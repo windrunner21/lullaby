@@ -139,3 +139,30 @@ func TestFetchHLSLeavesLiveToFFmpeg(t *testing.T) {
 		t.Errorf("a live playlist: %v, want ErrNotSimple", err)
 	}
 }
+
+func TestHLSLinksAfterRedirects(t *testing.T) {
+	// Relative links are relative to where a playlist is found in the end, as
+	// ffmpeg has them, not to where it was asked for.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/old/master.m3u8":
+			http.Redirect(w, r, "/a/master.m3u8", http.StatusFound)
+		case "/a/master.m3u8":
+			io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=96000\nlow/playlist.m3u8\n")
+		case "/a/low/playlist.m3u8":
+			http.Redirect(w, r, "/b/playlist.m3u8", http.StatusFound)
+		case "/b/playlist.m3u8":
+			io.WriteString(w, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\npiece0.m4s\n#EXT-X-ENDLIST\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	pieces, err := hlsPieces(context.Background(), srv.Client(), Source{URL: srv.URL + "/old/master.m3u8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{srv.URL + "/b/init.mp4", srv.URL + "/b/piece0.m4s"}; strings.Join(pieces, " ") != strings.Join(want, " ") {
+		t.Errorf("pieces %q, want %q", pieces, want)
+	}
+}

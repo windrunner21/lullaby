@@ -30,7 +30,7 @@ func TestHLSTooBig(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: maxPiece + 1,
 			Body: io.NopCloser(strings.NewReader(""))}, nil
 	})}
-	if _, err := getWhole(context.Background(), big, nil, "https://audio.invalid/a.ts", maxPiece); !errors.Is(err, ErrTooBig) {
+	if _, _, err := getWhole(context.Background(), big, nil, "https://audio.invalid/a.ts", maxPiece); !errors.Is(err, ErrTooBig) {
 		t.Errorf("getWhole = %v, want ErrTooBig", err)
 	}
 }

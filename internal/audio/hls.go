@@ -70,11 +70,9 @@ func hlsPieces(ctx context.Context, client *http.Client, src Source) ([]string, 
 		if len(link) > maxLink {
 			return nil, fmt.Errorf("hls: %w: a link of %d bytes", ErrTooBig, len(link))
 		}
-		body, err := getWhole(ctx, client, src.Header, link, maxPlaylist)
-		if err != nil {
-			return nil, err
-		}
-		base, err := url.Parse(link)
+		// Its links are relative to where it was found in the end, after
+		// redirects, as ffmpeg has them.
+		body, base, err := getWhole(ctx, client, src.Header, link, maxPlaylist)
 		if err != nil {
 			return nil, err
 		}
@@ -200,7 +198,7 @@ func getPieces(ctx context.Context, client *http.Client, header http.Header, pie
 		answer := make(chan got, 1)
 		results[i%piecesAhead] = answer
 		go func() {
-			data, err := getWhole(ctx, client, header, pieces[i], maxPiece)
+			data, _, err := getWhole(ctx, client, header, pieces[i], maxPiece)
 			answer <- got{data, err}
 		}()
 	}
@@ -228,9 +226,11 @@ func getPieces(ctx context.Context, client *http.Client, header http.Header, pie
 }
 
 // getWhole downloads one piece or playlist of at most limit bytes, trying
-// again a few times.
-func getWhole(ctx context.Context, client *http.Client, header http.Header, link string, limit int64) ([]byte, error) {
+// again a few times. It also returns where the answer came from, after any
+// redirects.
+func getWhole(ctx context.Context, client *http.Client, header http.Header, link string, limit int64) ([]byte, *url.URL, error) {
 	var data []byte
+	var from *url.URL
 	err := retry(ctx, func() error {
 		ctx, cancel := context.WithTimeout(ctx, pieceTimeout)
 		defer cancel()
@@ -249,6 +249,11 @@ func getWhole(ctx context.Context, client *http.Client, header http.Header, link
 		if resp.StatusCode != http.StatusOK {
 			return &statusError{resp.StatusCode}
 		}
+		// net/http's transport says which request it answered; others may not.
+		from = req.URL
+		if resp.Request != nil {
+			from = resp.Request.URL
+		}
 		switch n := resp.ContentLength; {
 		case n > limit:
 			return fmt.Errorf("hls: %w: %d bytes", ErrTooBig, n)
@@ -264,5 +269,5 @@ func getWhole(ctx context.Context, client *http.Client, header http.Header, link
 		}
 		return err
 	})
-	return data, err
+	return data, from, err
 }
