@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +24,9 @@ const (
 	// keepFor is how much of a link's life is left when Finder stops reusing
 	// it, so a song found from memory still plays to its end.
 	keepFor = time.Hour
+	// cachedKeepFor is how long a catalog-to-YouTube mapping resolved from the
+	// disk cache is remembered in memory so repeat catalog links don't re-scrape.
+	cachedKeepFor = 6 * time.Hour
 	// maxKept is how many found songs Finder remembers.
 	maxKept = 500
 	// botCheckFor is how long YouTube links go straight to the spare account
@@ -38,6 +44,10 @@ type lookup interface {
 	Lookup(ctx context.Context, link string) (songs.Song, error)
 }
 
+type privateLookup interface {
+	lookupPrivate(ctx context.Context, link string) (songs.Song, bool, error)
+}
+
 // Finder looks songs up the fast way first, on YouTube and SoundCloud, and
 // falls back to yt-dlp, which also knows every other site.
 type Finder struct {
@@ -50,6 +60,10 @@ type Finder struct {
 	// Music, like through the engine's searches, which are shared and
 	// remembered. Nil asks YouTube Music each time.
 	Search func(ctx context.Context, query string) ([]songs.Song, error)
+	// Cached, if set, returns a song's metadata when its audio is already
+	// cached on disk under canonical key, so Find skips asking the site.
+	// FindFresh ignores it so an evicted song can still be fetched live.
+	Cached func(key string) (songs.Song, bool)
 
 	youtube    lookup // by video ID
 	soundcloud lookup
@@ -61,7 +75,7 @@ type Finder struct {
 	mu sync.Mutex
 	// kept remembers found songs by link while their links still work, so
 	// a song played again doesn't wait for a lookup or ask the site again.
-	kept map[string]songs.Song
+	kept map[string]keptSong
 	// finding are the lookups on their way, by link, so a song asked for
 	// twice at once, like while it's typed and again on Enter, is looked up
 	// once.
@@ -70,13 +84,21 @@ type Finder struct {
 	checked time.Time
 }
 
+type keptSong struct {
+	song    songs.Song
+	until   time.Time
+	private bool
+}
+
 // finding is a lookup on its way, which everyone asking for the same song
 // waits for.
 type finding struct {
-	done  chan struct{}
-	ahead bool // only the fast ways, for FindAhead
-	song  songs.Song
-	err   error
+	done     chan struct{}
+	ahead    bool // only the fast ways, for FindAhead
+	useCache bool // whether this lookup was allowed to use disk metadata
+	private  bool // whether credentials/cookies/private token were used
+	song     songs.Song
+	err      error
 }
 
 // errAhead is a lookup FindAhead leaves for when the song is asked for.
@@ -102,7 +124,38 @@ func NewFinder(yt *YouTube, sc *SoundCloud, dl, signedIn *YTDLP, catalogs ...Cat
 // song is being looked up already, it waits for that lookup, which runs with
 // the first asker's ctx.
 func (f *Finder) Find(ctx context.Context, link string) (songs.Song, error) {
-	return f.lookup(ctx, link, false)
+	song, _, err := f.lookup(ctx, ctx, link, false, true)
+	return song, err
+}
+
+// FindTrack is Find and also reports whether the resolved song is eligible for
+// the shared disk cache (false for private SoundCloud links or signed-in
+// YouTube fallbacks).
+func (f *Finder) FindTrack(ctx context.Context, link string) (song songs.Song, cacheable bool, err error) {
+	song, private, err := f.lookup(ctx, ctx, link, false, true)
+	return song, !private, err
+}
+
+// FindLive looks up a live audio URL for link, skipping the disk cache without
+// evicting any valid live entry already kept in memory. The shared lookup runs
+// under life while the caller stops waiting when wait ends.
+func (f *Finder) FindLive(wait, life context.Context, link string) (song songs.Song, cacheable bool, err error) {
+	song, private, err := f.lookup(wait, life, link, false, false)
+	return song, !private, err
+}
+
+// FindFresh looks up the song at link, forgetting any remembered copy whose
+// audio URL is staleURL and bypassing Cached, for when a link expires mid-song.
+// The shared lookup runs under life so one canceled waiter can't abort another's.
+func (f *Finder) FindFresh(wait, life context.Context, link, staleURL string) (song songs.Song, cacheable bool, err error) {
+	key := f.Key(link)
+	f.mu.Lock()
+	if e, ok := f.kept[key]; ok && (staleURL == "" || e.song.Audio.URL == staleURL) {
+		delete(f.kept, key)
+	}
+	f.mu.Unlock()
+	song, private, err := f.lookup(wait, life, link, false, false)
+	return song, !private, err
 }
 
 // Knows reports whether the song at link is remembered, so finding it asks
@@ -110,8 +163,20 @@ func (f *Finder) Find(ctx context.Context, link string) (songs.Song, error) {
 func (f *Finder) Knows(link string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, ok := f.recallLocked(f.key(link))
+	_, _, ok := f.recallLocked(f.Key(link), true)
 	return ok
+}
+
+// Peek returns a remembered non-private song for link without asking any site
+// or touching disk, e.g. so playNow can detect cached catalog tracks.
+func (f *Finder) Peek(link string) (songs.Song, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	song, private, ok := f.recallLocked(f.Key(link), true)
+	if !ok || private {
+		return songs.Song{}, false
+	}
+	return song, true
 }
 
 // FindAhead looks up the song at link while someone is still choosing it, so
@@ -120,28 +185,42 @@ func (f *Finder) Knows(link string) bool {
 // up asking for mustn't cost seconds, or tie up the spare account.
 func (f *Finder) FindAhead(ctx context.Context, link string) {
 	if f.Fast(link) {
-		f.lookup(ctx, link, true)
+		f.lookup(ctx, ctx, link, true, true)
 	}
 }
 
-func (f *Finder) lookup(ctx context.Context, link string, ahead bool) (songs.Song, error) {
-	key := f.key(link)
+func (f *Finder) lookup(wait, life context.Context, link string, ahead, useCache bool) (songs.Song, bool, error) {
+	key := f.Key(link)
 	f.mu.Lock()
-	if song, ok := f.recallLocked(key); ok {
+	if song, private, ok := f.recallLocked(key, useCache); ok {
 		f.mu.Unlock()
-		return song, nil
+		return song, private, nil
+	}
+	f.mu.Unlock()
+	if useCache && f.Cached != nil {
+		if song, ok := f.Cached(key); ok {
+			return song, false, nil
+		}
+	}
+	if err := wait.Err(); err != nil {
+		return songs.Song{}, false, err
+	}
+	f.mu.Lock()
+	if song, private, ok := f.recallLocked(key, useCache); ok {
+		f.mu.Unlock()
+		return song, private, nil
 	}
 	w, ok := f.finding[key]
 	if !ok {
-		w = &finding{done: make(chan struct{}), ahead: ahead}
+		w = &finding{done: make(chan struct{}), ahead: ahead, useCache: useCache}
 		if f.finding == nil {
 			f.finding = make(map[string]*finding)
 		}
 		f.finding[key] = w
 		go func() {
-			w.song, w.err = f.find(ctx, link, ahead)
+			w.song, w.private, w.err = f.find(life, link, ahead, useCache)
 			if w.err == nil {
-				f.keep(key, w.song)
+				f.keep(key, w.song, w.private)
 			}
 			f.mu.Lock()
 			delete(f.finding, key)
@@ -153,11 +232,17 @@ func (f *Finder) lookup(ctx context.Context, link string, ahead bool) (songs.Son
 	select {
 	case <-w.done:
 		if w.err != nil && w.ahead && !ahead {
-			return f.lookup(ctx, link, false) // ahead, only the fast ways were tried
+			return f.lookup(wait, life, link, false, useCache) // ahead, only the fast ways were tried
 		}
-		return w.song, w.err
-	case <-ctx.Done():
-		return songs.Song{}, ctx.Err()
+		if w.err == nil && !useCache && w.song.Audio.URL == "" {
+			if w.useCache {
+				return f.lookup(wait, life, link, false, false) // joined an earlier cached-only lookup
+			}
+			return songs.Song{}, false, fmt.Errorf("%s: %w", link, songs.ErrNoAudio)
+		}
+		return w.song, w.private, w.err
+	case <-wait.Done():
+		return songs.Song{}, false, wait.Err()
 	}
 }
 
@@ -177,14 +262,16 @@ func (f *Finder) Fast(link string) bool {
 }
 
 // find looks the song at link up. ahead, it only takes the fast ways.
-func (f *Finder) find(ctx context.Context, link string, ahead bool) (songs.Song, error) {
+// private is true when cookies, credentials or a private share token were used.
+func (f *Finder) find(ctx context.Context, link string, ahead, useCache bool) (songs.Song, bool, error) {
 	if id, ok := songs.YouTubeID(link); ok {
 		checked := f.botChecked()
 		switch {
 		case checked && ahead:
-			return songs.Song{}, errAhead
+			return songs.Song{}, false, errAhead
 		case checked && f.signedIn != nil:
-			return f.asSignedIn(ctx, songs.WatchLink(id))
+			song, err := f.asSignedIn(ctx, songs.WatchLink(id))
+			return song, true, err
 		}
 		song, err := f.youtube.Lookup(ctx, id)
 		if errors.Is(err, songs.ErrBotCheck) {
@@ -193,48 +280,66 @@ func (f *Finder) find(ctx context.Context, link string, ahead bool) (songs.Song,
 			f.mu.Unlock()
 			if f.signedIn != nil && !ahead {
 				logger(f.Logger).Info("youtube made a bot check, so the spare account signs in for a while", slog.String("link", songs.WatchLink(id)))
-				return f.asSignedIn(ctx, songs.WatchLink(id))
+				song, err := f.asSignedIn(ctx, songs.WatchLink(id))
+				return song, true, err
 			}
 		}
 		if ahead {
-			return song, err
+			return song, false, err
 		}
-		return f.orBackup(ctx, song, err, "youtube", songs.WatchLink(id))
+		song, err = f.orBackup(ctx, song, err, "youtube", songs.WatchLink(id))
+		return song, err == nil && hasAuthHeader(song.Audio.Header), err
 	}
 	if songs.IsYouTube(link) {
 		// A playlist, a channel, or another page that isn't one video. yt-dlp
 		// would look up every video on it, which is how the bot check starts.
-		return songs.Song{}, fmt.Errorf("youtube %s: %w", link, songs.ErrPlaylist)
+		return songs.Song{}, false, fmt.Errorf("youtube %s: %w", link, songs.ErrPlaylist)
 	}
 	if songs.IsSoundCloud(link) {
-		song, err := f.soundcloud.Lookup(ctx, link)
-		if ahead {
-			return song, err
+		var song songs.Song
+		var private bool
+		var err error
+		if pl, ok := f.soundcloud.(privateLookup); ok {
+			song, private, err = pl.lookupPrivate(ctx, link)
+		} else {
+			song, err = f.soundcloud.Lookup(ctx, link)
+			private = isPrivateSoundCloudLink(link)
 		}
-		return f.orBackup(ctx, song, err, "soundcloud", link)
+		if ahead {
+			return song, private, err
+		}
+		if err != nil {
+			song, err = f.orBackup(ctx, song, err, "soundcloud", link)
+			if err == nil && (host(link) == "on.soundcloud.com" || isPrivateSoundCloudLink(link) || isPrivateSoundCloudLink(song.Link) || hasAuthHeader(song.Audio.Header)) {
+				private = true
+			}
+		}
+		return song, private, err
 	}
 	for _, c := range f.catalogs {
 		if c.Owns(link) {
-			return f.byName(ctx, c, link, ahead)
+			return f.byName(ctx, c, link, ahead, useCache)
 		}
 	}
 	if ahead {
-		return songs.Song{}, errAhead
+		return songs.Song{}, false, errAhead
 	}
 	if f.ytdlp == nil {
-		return songs.Song{}, fmt.Errorf("%s: %w", link, songs.ErrNoYTDLP)
+		return songs.Song{}, false, fmt.Errorf("%s: %w", link, songs.ErrNoYTDLP)
 	}
 	if f.GuardLinks {
 		if err := netguard.CheckLink(ctx, link); err != nil {
-			return songs.Song{}, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
+			return songs.Song{}, false, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
 		}
 	}
-	return f.ytdlp.Lookup(ctx, link)
+	song, err := f.ytdlp.Lookup(ctx, link)
+	private := err == nil && (hasAuthHeader(song.Audio.Header) || redact.Link(link) != link || redact.Link(song.Link) != song.Link)
+	return song, private, err
 }
 
-// key is how the song at link is remembered: the same for every link to it,
+// Key is how the song at link is remembered: the same for every link to it,
 // like youtu.be and youtube.com links, or two shares of a Spotify song.
-func (f *Finder) key(link string) string {
+func (f *Finder) Key(link string) string {
 	if id, ok := songs.YouTubeID(link); ok {
 		return songs.WatchLink(id)
 	}
@@ -266,37 +371,65 @@ func (f *Finder) asSignedIn(ctx context.Context, link string) (songs.Song, error
 	return song, err
 }
 
-// recallLocked returns a song found before whose link still has keepFor to
-// go. f.mu must be held.
-func (f *Finder) recallLocked(key string) (songs.Song, bool) {
-	song, ok := f.kept[key]
-	if !ok || time.Until(song.Audio.Expires) < keepFor {
-		return songs.Song{}, false
+// recallLocked returns a remembered song if it is still valid for this lookup.
+// When useCache is false, disk-backed entries without a live audio URL are
+// skipped. f.mu must be held.
+func (f *Finder) recallLocked(key string, useCache bool) (songs.Song, bool, bool) {
+	e, ok := f.kept[key]
+	if !ok || !time.Now().Before(e.until) {
+		return songs.Song{}, false, false
 	}
-	return song, true
+	if !useCache && e.song.Audio.URL == "" {
+		return songs.Song{}, false, false
+	}
+	return e.song, e.private, true
 }
 
-// keep remembers a found song, if its link says how long it works.
-func (f *Finder) keep(key string, song songs.Song) {
-	if time.Until(song.Audio.Expires) < keepFor {
+// keep remembers a found song while its link is fresh, or for cachedKeepFor
+// when it's a non-private catalog match backed by the disk cache.
+func (f *Finder) keep(key string, song songs.Song, private bool) {
+	var until time.Time
+	switch {
+	case song.Audio.URL != "":
+		if time.Until(song.Audio.Expires) < keepFor {
+			return
+		}
+		until = song.Audio.Expires.Add(-keepFor)
+	case song.ID != "" && !private:
+		until = time.Now().Add(cachedKeepFor)
+	default:
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.kept == nil {
-		f.kept = make(map[string]songs.Song)
+		f.kept = make(map[string]keptSong)
 	}
+	now := time.Now()
 	if len(f.kept) >= maxKept {
-		for k, s := range f.kept {
-			if time.Until(s.Audio.Expires) < keepFor {
+		for k, e := range f.kept {
+			if !now.Before(e.until) {
 				delete(f.kept, k)
 			}
 		}
 	}
-	if len(f.kept) >= maxKept {
-		clear(f.kept)
+	if over := len(f.kept) - maxKept + 1; over > 0 {
+		type entry struct {
+			key   string
+			until time.Time
+		}
+		entries := make([]entry, 0, len(f.kept))
+		for k, e := range f.kept {
+			entries = append(entries, entry{k, e.until})
+		}
+		slices.SortFunc(entries, func(a, b entry) int {
+			return a.until.Compare(b.until)
+		})
+		for _, item := range entries[:min(over+maxKept/10, len(entries))] {
+			delete(f.kept, item.key)
+		}
 	}
-	f.kept[key] = song
+	f.kept[key] = keptSong{song: song, until: until, private: private}
 }
 
 // orBackup returns what the fast way found, or asks yt-dlp when it failed.
@@ -311,6 +444,23 @@ func (f *Finder) orBackup(ctx context.Context, song songs.Song, err error, site,
 		// yt-dlp would follow the same link where it was refused.
 		return song, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
 	}
-	logger(f.Logger).Warn(site+" fast path failed, trying yt-dlp", slog.String("link", redact.Link(link)), redact.Attr(err))
+	logger(f.Logger).Warn(site+" fast path failed, trying yt-dlp", slog.String("link", logLink(link)), redact.Attr(err))
 	return f.ytdlp.Lookup(ctx, link)
+}
+
+func logLink(link string) string {
+	if host(link) == "on.soundcloud.com" {
+		return "https://on.soundcloud.com/…"
+	}
+	return redact.Link(link)
+}
+
+func hasAuthHeader(h http.Header) bool {
+	for k := range h {
+		switch strings.ToLower(k) {
+		case "authorization", "cookie", "proxy-authorization", "x-api-key", "api-key", "x-auth-token":
+			return true
+		}
+	}
+	return false
 }

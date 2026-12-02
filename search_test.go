@@ -305,11 +305,11 @@ func TestEarlyLookupFollowsTheLastKeystroke(t *testing.T) {
 func TestEarlyLookupsHaveABudget(t *testing.T) {
 	lookedUp := make(chan string, 10)
 	e := offlineEngine(t, musicAnswers(nil, lookedUp), silentEncoder(t), "")
-	e.mu.Lock()
+	e.searchMu.Lock()
 	for range maxLookAhead {
 		e.lookedAhead = append(e.lookedAhead, time.Now())
 	}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	someone := typist{1, 3}
 	e.settle(someone, e.typed(someone), songs.WatchLink("aaaaaaaaaaa"), settleAfter)
 	select {
@@ -318,11 +318,11 @@ func TestEarlyLookupsHaveABudget(t *testing.T) {
 	case <-time.After(settleAfter + 200*time.Millisecond):
 	}
 	// An hour on, there's room again.
-	e.mu.Lock()
+	e.searchMu.Lock()
 	for i := range e.lookedAhead {
 		e.lookedAhead[i] = time.Now().Add(-time.Hour)
 	}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	e.settle(someone, e.typed(someone), songs.WatchLink("aaaaaaaaaaa"), settleAfter)
 	select {
 	case <-lookedUp:
@@ -412,6 +412,10 @@ func TestCover(t *testing.T) {
 	if got, want := cover(in), "https://yt3.googleusercontent.com/o3i9-dA34xDjbw1hz4nhJO6LA6V4=w544-h544-l90-rj"; got != want {
 		t.Errorf("cover = %q, want %q", got, want)
 	}
+	in2 := "https://example.com/=wfoo=w60-h60"
+	if got, want := cover(in2), "https://example.com/=wfoo=w544-h544"; got != want {
+		t.Errorf("cover after partial match = %q, want %q", got, want)
+	}
 	if got := cover("https://i.ytimg.com/vi/LDY_XyxBu8A/sddefault.jpg"); got != "https://i.ytimg.com/vi/LDY_XyxBu8A/sddefault.jpg" {
 		t.Errorf("cover changed a link without a size: %q", got)
 	}
@@ -420,11 +424,11 @@ func TestCover(t *testing.T) {
 func TestPastedLinksCountTowardTheBudget(t *testing.T) {
 	lookedUp := make(chan string, maxLookAhead+5)
 	e := offlineEngine(t, musicAnswers(nil, lookedUp), silentEncoder(t), "")
-	e.mu.Lock()
+	e.searchMu.Lock()
 	for range maxLookAhead {
 		e.lookedAhead = append(e.lookedAhead, time.Now())
 	}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	for i := range 3 {
 		e.SuggestFor(context.Background(), SuggestRequest{GuildID: 1, UserID: snowflake.ID(100 + i), Query: songs.WatchLink(fmt.Sprintf("%011d", i))})
 	}
@@ -435,9 +439,9 @@ func TestPastedLinksCountTowardTheBudget(t *testing.T) {
 	}
 
 	// With room, a pasted link is looked up without waiting for a pause.
-	e.mu.Lock()
+	e.searchMu.Lock()
 	e.lookedAhead = nil
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	start := time.Now()
 	e.SuggestFor(context.Background(), SuggestRequest{GuildID: 1, UserID: 9, Query: songs.WatchLink("aaaaaaaaaaa")})
 	select {
@@ -553,9 +557,9 @@ func TestEarlyLookupSlotsAreFreed(t *testing.T) {
 				unblock()
 			}
 			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
-				e.mu.Lock()
+				e.searchMu.Lock()
 				busy := e.lookingAhead
-				e.mu.Unlock()
+				e.searchMu.Unlock()
 				if busy == 0 {
 					break
 				}
@@ -590,16 +594,36 @@ func TestUntrackedTypistStillGetsChoices(t *testing.T) {
 	for i := range maxTypists {
 		e.typed(typist{1, snowflake.ID(i + 1)})
 	}
-	e.mu.Lock()
+	e.searchMu.Lock()
 	e.keepSearchLocked("sza snooze", []songs.Song{{Title: "Snooze", Artist: "SZA", Link: songs.WatchLink("aaaaaaaaaaa")}})
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	got := e.SuggestFor(context.Background(), SuggestRequest{GuildID: 1, UserID: 1000, Query: "sza snooze"})
 	if len(got) != 1 || got[0].Title != "Snooze" {
 		t.Fatalf("a typist past the limit got %+v, want the remembered choice", got)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	if len(e.typing) != maxTypists || e.lookingAhead != 0 || len(e.lookedAhead) != 0 {
 		t.Errorf("a typist past the limit was tracked or looked up early: %d typists, %d asking, %d counted", len(e.typing), e.lookingAhead, len(e.lookedAhead))
+	}
+}
+
+func BenchmarkNarrowed(b *testing.B) {
+	e := &Engine{searched: make(map[string]search, maxSearched)}
+	now := time.Now()
+	cand := make([]songs.Song, 20)
+	for i := range cand {
+		cand[i] = songs.Song{Title: fmt.Sprintf("Snooze Track %d", i), Artist: "SZA"}
+	}
+	for i := range maxSearched - 1 {
+		e.searched[fmt.Sprintf("query %04d", i)] = search{found: cand, at: now, used: now}
+	}
+	e.searched["sza sno"] = search{found: cand, at: now, used: now}
+	b.ReportAllocs()
+	for b.Loop() {
+		got, ok := e.narrowed("sza snoo")
+		if !ok || len(got) == 0 {
+			b.Fatal("narrowed missed")
+		}
 	}
 }

@@ -1,9 +1,11 @@
 package lullaby
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -137,15 +139,16 @@ func TestStopsWhenItsLifetimeEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stream := track.stream
 	select {
-	case <-track.stream.Done():
+	case <-stream.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("the stand-in encoder never finished")
 	}
 
 	cancel()
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		frame, ferr := track.stream.ProvideOpusFrame()
+		frame, ferr := stream.ProvideOpusFrame()
 		_, inVoice := e.Channel(1)
 		if frame == nil && ferr == io.EOF && !inVoice {
 			break
@@ -331,5 +334,105 @@ func TestStoppingIsntASongEnding(t *testing.T) {
 	case end := <-told:
 		t.Errorf("the engine stopping was told as a song ending: %+v", end)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestPlayRefreshesExpiredLinkMidSong(t *testing.T) {
+	// A YouTube audio link works for the first 1 MB piece, then returns 403.
+	// Engine asks Finder for a fresh link and finishes the song from it.
+	const piece = 1 << 20
+	data := make([]byte, piece+piece/2)
+	for i := range data {
+		data[i] = byte(i*31 + 7)
+	}
+	var lookups atomic.Int32
+	client := &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/youtubei/v1/player" {
+			u := "https://audio.invalid/v1"
+			if lookups.Add(1) > 1 {
+				u = "https://audio.invalid/v2"
+			}
+			return answer200(fmt.Sprintf(`{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"long mix"},"streamingData":{"expiresInSeconds":"21600","adaptiveFormats":[{"mimeType":"audio/mp4","bitrate":128000,"url":%q}]}}`, u)), nil
+		}
+		if r.URL.Path == "/v1" && r.Header.Get("Range") != "bytes=0-1048575" {
+			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("expired"))}, nil
+		}
+		if r.URL.Path == "/v1" || r.URL.Path == "/v2" {
+			var start, end int
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+				t.Errorf("unexpected Range %q", r.Header.Get("Range"))
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			if end >= len(data) {
+				end = len(data) - 1
+			}
+			chunk := data[start : end+1]
+			return &http.Response{
+				StatusCode:    http.StatusPartialContent,
+				Header:        http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end, len(data))}},
+				ContentLength: int64(len(chunk)),
+				Body:          io.NopCloser(bytes.NewReader(chunk)),
+			}, nil
+		}
+		return answer200(`{}`), nil
+	})}
+
+	// Stand-in encoder that drains stdin into $0.in before emitting silence,
+	// so every byte from Fetch has to arrive cleanly.
+	encoder := silentEncoder(t)
+	if err := os.WriteFile(encoder, []byte("#!/bin/sh\ncat > \"$0.in\" && exec cat \"$0.ogg\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	e := offlineEngine(t, client, encoder, "")
+	track, _, err := e.Play(context.Background(), Request{GuildID: 1, ChannelID: 100, Query: songs.WatchLink("aaaaaaaaaaa")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-track.stream.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stream never finished after refreshing the link")
+	}
+	if err := track.stream.Err(); err != nil {
+		t.Fatalf("stream.Err() = %v, want nil", err)
+	}
+	got, err := os.ReadFile(encoder + ".in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("encoder read %d bytes, want the same %d", len(got), len(data))
+	}
+	if n := lookups.Load(); n != 2 {
+		t.Errorf("player looked up %d times, want 2 (initial + mid-song refresh)", n)
+	}
+}
+
+func TestLookupLink(t *testing.T) {
+	tests := []struct {
+		name string
+		song songs.Song
+		want string
+	}{
+		{
+			name: "youtube",
+			song: songs.Song{ID: "aaaaaaaaaaa", Link: songs.WatchLink("aaaaaaaaaaa")},
+			want: songs.WatchLink("aaaaaaaaaaa"),
+		},
+		{
+			name: "catalog track matched on youtube",
+			song: songs.Song{ID: "aaaaaaaaaaa", Link: "https://open.spotify.com/track/123"},
+			want: songs.WatchLink("aaaaaaaaaaa"),
+		},
+		{
+			name: "soundcloud",
+			song: songs.Song{Link: "https://soundcloud.com/artist/track"},
+			want: "https://soundcloud.com/artist/track",
+		},
+	}
+	for _, tt := range tests {
+		if got := lookupLink(tt.song); got != tt.want {
+			t.Errorf("%s: lookupLink = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }

@@ -44,7 +44,7 @@ func TestRunStopsChildren(t *testing.T) {
 		t.Fatal("canceling waited for the child")
 	}
 	// The child was stopped with it, not left running.
-	for deadline := time.Now().Add(2 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); !processGone(pid); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			syscall.Kill(pid, syscall.SIGKILL)
 			t.Fatal("the child kept running")
@@ -74,15 +74,23 @@ func TestRunStopsChildrenOfACrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Kill(pid, syscall.SIGKILL)
-	// kill(pid, 0) sees zombies too, so the state says whether it's gone.
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-		_, state, _ := strings.Cut(string(stat), ") ")
-		if err != nil || strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
-			return
-		}
+	for deadline := time.Now().Add(2 * time.Second); !processGone(pid); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("yt-dlp crashed, and its child kept running (state %.1s)", state)
+			t.Fatal("yt-dlp crashed, and its child kept running")
 		}
 	}
+}
+
+// processGone reports whether pid has exited. kill(pid, 0) sees zombies too,
+// so on Linux /proc says whether it's already a zombie waiting to be reaped.
+func processGone(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return true
+	}
+	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return false
+	}
+	_, state, ok := strings.Cut(string(stat), ") ")
+	return ok && (strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X"))
 }

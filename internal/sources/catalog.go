@@ -46,10 +46,10 @@ type Track struct {
 // byName plays a catalog's song: it finds the same song on YouTube Music,
 // and gives it the catalog's link, title, artists and cover, since those are
 // what the person asked for. ahead, it only takes the fast ways.
-func (f *Finder) byName(ctx context.Context, c Catalog, link string, ahead bool) (songs.Song, error) {
+func (f *Finder) byName(ctx context.Context, c Catalog, link string, ahead, useCache bool) (songs.Song, bool, error) {
 	t, err := c.Track(ctx, link)
 	if err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, false, err
 	}
 	// A short link is only named once it's followed: it may be a song
 	// already found through another link. A link with a name of its own
@@ -62,14 +62,14 @@ func (f *Finder) byName(ctx context.Context, c Catalog, link string, ahead bool)
 	}
 	if named {
 		f.mu.Lock()
-		song, ok := f.recallLocked(key)
+		song, private, ok := f.recallLocked(key, useCache)
 		f.mu.Unlock()
 		if ok {
-			return song, nil
+			return song, private, nil
 		}
 	}
 	if ahead && f.botChecked() {
-		return songs.Song{}, errAhead // its search would ask YouTube Music too
+		return songs.Song{}, false, errAhead // its search would ask YouTube Music too
 	}
 	query := t.Title
 	if len(t.Artists) > 0 {
@@ -81,24 +81,24 @@ func (f *Finder) byName(ctx context.Context, c Catalog, link string, ahead bool)
 	}
 	found, err := search(ctx, query)
 	if err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, false, err
 	}
 	same, ok := match(t, found)
 	if !ok {
-		return songs.Song{}, fmt.Errorf("%s: %w", t.Link, songs.ErrNoMatch)
+		return songs.Song{}, false, fmt.Errorf("%s: %w", t.Link, songs.ErrNoMatch)
 	}
-	song, err := f.lookup(ctx, same.Link, ahead)
+	song, private, err := f.lookup(ctx, ctx, same.Link, ahead, useCache)
 	if err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, false, err
 	}
 	song.Link, song.Title, song.Artist = t.Link, t.Title, strings.Join(t.Artists, ", ")
 	if t.Cover != "" {
 		song.Thumbnail = t.Cover
 	}
 	if named {
-		f.keep(key, song)
+		f.keep(key, song, private)
 	}
-	return song, nil
+	return song, private, nil
 }
 
 // match picks the song in found that's the same as t: it needs two of t's
@@ -106,14 +106,21 @@ func (f *Finder) byName(ctx context.Context, c Catalog, link string, ahead bool)
 // order, likeliest first, so ties go to the earlier song.
 func match(t Track, found []songs.Song) (songs.Song, bool) {
 	title := simple(mainTitle(t.Title))
+	artists := make([]string, len(t.Artists))
+	for i, a := range t.Artists {
+		artists[i] = simple(a)
+	}
 	var best songs.Song
 	bestScore := 0
 	for _, s := range found {
 		titled := hasWords(simple(s.Title), title) || hasWords(title, simple(mainTitle(s.Title)))
 		byArtist := false
-		for _, a := range t.Artists {
-			a, b := simple(a), simple(s.Artist)
-			byArtist = byArtist || hasWords(b, a) || hasWords(a, b)
+		b := simple(s.Artist)
+		for _, a := range artists {
+			if hasWords(b, a) || hasWords(a, b) {
+				byArtist = true
+				break
+			}
 		}
 		close := false
 		if t.Length > 0 && s.Length > 0 {
@@ -155,11 +162,13 @@ func mainTitle(title string) string {
 	return title
 }
 
+var apostrophes = strings.NewReplacer("'", "", "’", "")
+
 // simple is s in lower case, with only its letters and numbers, a space
 // between each word. Apostrophes go without a space, so "Don't" and "Dont"
 // are the same.
 func simple(s string) string {
-	s = strings.NewReplacer("'", "", "’", "").Replace(strings.ToLower(s))
+	s = apostrophes.Replace(strings.ToLower(s))
 	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	}), " ")

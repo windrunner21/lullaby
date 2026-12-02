@@ -45,3 +45,38 @@ func TestSpareFFmpeg(t *testing.T) {
 		s.Close()
 	}
 }
+
+func TestSpareTimerAndShutdown(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "ffmpeg")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec cat > /dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	life, cancel := context.WithCancel(context.Background())
+	e := &Engine{ctx: life, ffmpeg: fake}
+	e.startSpare()
+	e.mu.Lock()
+	timer := e.spareTimer
+	e.mu.Unlock()
+	if timer == nil {
+		t.Fatal("no spareTimer set")
+	}
+	got, err := e.ffmpegFor(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Close()
+	e.mu.Lock()
+	leftTimer := e.spareTimer
+	e.mu.Unlock()
+	if leftTimer != nil {
+		t.Error("spareTimer was not cleared when ffmpegFor took the spare")
+	}
+
+	cancel()
+	e.startSpare()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.spare != nil || e.spareTimer != nil {
+		t.Errorf("kept spare %v / timer %v after shutdown", e.spare, e.spareTimer)
+	}
+}

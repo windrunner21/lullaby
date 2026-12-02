@@ -22,7 +22,7 @@ func TestHLSTooBig(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: -1,
 			Body: io.NopCloser(strings.NewReader(text))}, nil
 	})}
-	if _, err := hlsPieces(context.Background(), client, Source{URL: "https://audio.invalid/list.m3u8"}); !errors.Is(err, ErrTooBig) {
+	if _, err := hlsPieces(context.Background(), client, Source{URL: "https://audio.invalid/list.m3u8"}, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("hlsPieces = %v, want ErrTooBig", err)
 	}
 	// Said up front, it isn't downloaded at all.
@@ -30,7 +30,7 @@ func TestHLSTooBig(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: maxPiece + 1,
 			Body: io.NopCloser(strings.NewReader(""))}, nil
 	})}
-	if _, _, err := getWhole(context.Background(), big, nil, "https://audio.invalid/a.ts", maxPiece); !errors.Is(err, ErrTooBig) {
+	if _, _, err := getWhole(context.Background(), big, "https://audio.invalid/list.m3u8", nil, "https://audio.invalid/a.ts", maxPiece); !errors.Is(err, ErrTooBig) {
 		t.Errorf("getWhole = %v, want ErrTooBig", err)
 	}
 }
@@ -38,7 +38,7 @@ func TestHLSTooBig(t *testing.T) {
 func TestHLSTooManyPieces(t *testing.T) {
 	base, _ := url.Parse("https://audio.invalid/list.m3u8")
 	text := "#EXTM3U\n" + strings.Repeat("#EXTINF:1,\nx\n", maxPieces+1) + "#EXT-X-ENDLIST\n"
-	if _, _, err := parsePlaylist(text, base); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist(text, base, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("parsePlaylist = %v, want ErrTooBig past %d pieces", err, maxPieces)
 	}
 }
@@ -47,7 +47,7 @@ func TestHLSLimitsHoldForPlaylistsLeftToFFmpeg(t *testing.T) {
 	// Encrypted, so it would go to ffmpeg; too many pieces, so it doesn't.
 	base, _ := url.Parse("https://audio.invalid/list.m3u8")
 	text := "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n" + strings.Repeat("#EXTINF:10,\npart.ts\n", maxPieces+1) + "#EXT-X-ENDLIST\n"
-	if _, _, err := parsePlaylist(text, base); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist(text, base, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("parsePlaylist = %v, want ErrTooBig before ErrNotSimple", err)
 	}
 }
@@ -57,11 +57,15 @@ func TestHLSLinksHaveABudget(t *testing.T) {
 	// front: a tiny playlist would come to megabytes of links.
 	base, _ := url.Parse("https://audio.invalid/" + strings.Repeat("a", 12<<10) + "/list.m3u8")
 	text := "#EXTM3U\n" + strings.Repeat("x\n", 2000) + "#EXT-X-ENDLIST\n"
-	if _, _, err := parsePlaylist(text, base); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist(text, base, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("parsePlaylist = %v, want ErrTooBig for %d KB of links", err, 2000*12)
 	}
+	master := "#EXTM3U\n" + strings.Repeat("#EXT-X-STREAM-INF:BANDWIDTH=64000\nx\n", 2000)
+	if _, _, _, err := parsePlaylist(master, base, variantKey{}); !errors.Is(err, ErrTooBig) {
+		t.Errorf("master parsePlaylist = %v, want ErrTooBig for %d KB of variant links", err, 2000*12)
+	}
 	long, _ := url.Parse("https://audio.invalid/" + strings.Repeat("a", maxLink) + "/list.m3u8")
-	if _, _, err := parsePlaylist("#EXTM3U\nx\n#EXT-X-ENDLIST\n", long); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist("#EXTM3U\nx\n#EXT-X-ENDLIST\n", long, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("parsePlaylist = %v, want ErrTooBig for a link over %d bytes", err, maxLink)
 	}
 }
@@ -71,7 +75,7 @@ func TestHLSLimitsCountByteRangeHeaders(t *testing.T) {
 	// counted against the limits first.
 	base, _ := url.Parse("https://audio.invalid/list.m3u8")
 	long := "#EXTM3U\n#EXT-X-MAP:URI=\"https://audio.invalid/" + strings.Repeat("a", maxLink) + "\",BYTERANGE=\"1@0\"\nx.ts\n#EXT-X-ENDLIST\n"
-	if _, _, err := parsePlaylist(long, base); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist(long, base, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("a header piece's link over %d bytes: %v, want ErrTooBig", maxLink, err)
 	}
 	var many strings.Builder
@@ -80,7 +84,7 @@ func TestHLSLimitsCountByteRangeHeaders(t *testing.T) {
 		fmt.Fprintf(&many, "#EXT-X-MAP:URI=\"init%d\",BYTERANGE=\"1@0\"\nx%d.ts\n", i, i)
 	}
 	many.WriteString("#EXT-X-ENDLIST\n")
-	if _, _, err := parsePlaylist(many.String(), base); !errors.Is(err, ErrTooBig) {
+	if _, _, _, err := parsePlaylist(many.String(), base, variantKey{}); !errors.Is(err, ErrTooBig) {
 		t.Errorf("%d header pieces and pieces: %v, want ErrTooBig", 2*(maxPieces/2+1), err)
 	}
 }

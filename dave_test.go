@@ -25,7 +25,7 @@ func TestBigFramesFit(t *testing.T) {
 	s := d.Create(slog.Default(), "1561439000512831680", conn)
 	defer d.forget(1, conn)
 
-	// At 128 kbit/s, a 20 ms frame can be over 600 bytes. disgo v0.19.6 makes
+	// At 128 kbit/s, a 20 ms frame can be over 600 bytes. disgo v0.20.0 makes
 	// room for it like this: still 512 long, with the capacity grown.
 	frame := bytes.Repeat([]byte{0xfc}, 650)
 	buf := slices.Grow(make([]byte, 512), s.MaxEncryptedFrameSize(len(frame)))
@@ -57,4 +57,19 @@ func TestDAVE(t *testing.T) {
 	if _, ok := d.sessions[1]; ok {
 		t.Error("the session is still kept after its connection was forgotten")
 	}
+}
+
+func BenchmarkDAVEHold(b *testing.B) {
+	d := NewDAVE()
+	conn := &fakeConn{guild: 1}
+	d.Create(nil, "1561439000512831680", conn)
+	defer d.forget(1, conn)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if d.hold(1) {
+				b.Fatal("unexpected hold")
+			}
+		}
+	})
 }

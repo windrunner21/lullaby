@@ -141,3 +141,29 @@ func TestFramesWithoutAGap(t *testing.T) {
 		t.Error("Close didn't stop the song")
 	}
 }
+
+type endlessSong struct {
+	done  chan struct{}
+	frame []byte
+}
+
+func (s *endlessSong) ProvideOpusFrame() ([]byte, error) { return s.frame, nil }
+func (s *endlessSong) Done() <-chan struct{}             { return s.done }
+func (s *endlessSong) Err() error                        { return nil }
+func (s *endlessSong) Close()                            {}
+
+func BenchmarkProvideOpusFrame(b *testing.B) {
+	d := NewDAVE()
+	conn := &fakeConn{guild: 1}
+	d.Create(nil, "1561439000512831680", conn)
+	defer d.forget(1, conn)
+
+	f := &frames{hold: func() bool { return d.hold(1) }, moved: func(opus, opus) {}}
+	f.play(&endlessSong{done: make(chan struct{}), frame: make([]byte, 320)}, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		if frame, err := f.ProvideOpusFrame(); frame == nil || err != nil {
+			b.Fatalf("ProvideOpusFrame = %v, %v", frame, err)
+		}
+	}
+}

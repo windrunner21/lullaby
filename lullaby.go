@@ -141,11 +141,25 @@ type Config struct {
 	// and the way to every other site. Empty is without it.
 	YTDLP string
 	// Bun is Bun's path or name, which yt-dlp runs YouTube's JavaScript
-	// with. Empty leaves it to yt-dlp.
+	// with. Empty leaves it to yt-dlp. Ignored when YTDLP is empty.
 	Bun string
 	// Cache is where yt-dlp keeps what it learned about YouTube's JavaScript.
 	// Empty is yt-dlp's own.
 	Cache string
+	// SongCache is a dedicated folder (owned by one Engine) where played songs'
+	// 20 ms Opus frames and metadata are kept on disk, so repeats play at once
+	// without asking YouTube or running ffmpeg again. Only user-requested songs
+	// that play to the end cleanly are saved, up to the smaller of 32 MiB (~33
+	// minutes) and SongCacheSize each; private or credential-bearing links are
+	// never cached, and Autoplay picks play from the cache when present without
+	// writing new entries. Empty turns disk caching off.
+	SongCache string
+	// SongCacheSize is the most bytes of committed songs SongCache may keep,
+	// dropping the songs played least lately first. Zero or less is 512 MiB
+	// when SongCache is set. Active recordings use a separate bounded temporary
+	// budget (up to the larger of one max-size song and a quarter of
+	// SongCacheSize, capped at SongCacheSize) until committed or aborted.
+	SongCacheSize int64
 	// Cookies is a cookies.txt file from a spare YouTube account, which
 	// yt-dlp signs in with during a bot check, so it needs YTDLP too. Empty
 	// is never signing in.
@@ -198,9 +212,10 @@ type Events interface {
 	// and Disconnected return the song that was playing, and StopSong's
 	// caller has it already. Nor is the end of the engine's lifetime.
 	Ended(guildID snowflake.ID, t *Track, end End)
-	// Left is called when the engine leaves voice by itself, because nothing
-	// played, or a song stayed paused, for a while. playing is the song that
-	// was playing, or nil.
+	// Left is called when the engine leaves voice by itself: because nothing
+	// played, a song stayed paused for a while, or the voice audio sender
+	// stopped unexpectedly while connected. playing is the song that was
+	// playing, or nil.
 	Left(guildID snowflake.ID, playing *Track)
 	// QueueChanged is called when the queue changes by itself: a song that
 	// won't start is passed over.
@@ -249,11 +264,14 @@ type Track struct {
 	// while others read it keeps it safe itself.
 	Meta any
 
-	e        *Engine
-	autoplay bool // Request.Autoplay's, which never changes
+	e           *Engine
+	autoplay    bool   // Request.Autoplay's, which never changes
+	refreshLink string // authorized lookup link kept in memory for refresh
 	// The rest is guarded by e.mu.
+	noCache bool // private or account-only audio; never cached on disk
 	song    songs.Song
-	stream  *audio.Stream // started once it plays, or is next in line
+	stream  *audio.Stream // started once it plays, or is next in line; cleared once over
+	played  time.Duration // final played duration snapshotted when stream is detached
 	skipped snowflake.ID  // who skipped it, if anyone
 	asked   time.Time
 	// cover is its cover, found while the song starts, or nil for the
@@ -262,6 +280,8 @@ type Track struct {
 	// preparing is closed once its stream has been started, or failed to;
 	// nil when that isn't happening. It's started once.
 	preparing chan struct{}
+	// stopPrep cancels an in-flight getReady for this track, if any (guarded by e.mu).
+	stopPrep context.CancelFunc
 }
 
 // Song is the song: its title, artist, length, link and its own cover. It's
@@ -286,12 +306,24 @@ func owned(song songs.Song) songs.Song {
 // Played is how much of the song has played, exact to the frame.
 func (t *Track) Played() time.Duration {
 	t.e.mu.Lock()
-	stream := t.stream
+	stream, played := t.stream, t.played
 	t.e.mu.Unlock()
 	if stream == nil {
-		return 0
+		return played
 	}
 	return stream.Played()
+}
+
+// detachStreamLocked snapshots Played and clears t.stream so finished or
+// stopped tracks retained by the app don't keep playback buffers alive.
+// e.mu must be held.
+func (t *Track) detachStreamLocked() *audio.Stream {
+	s := t.stream
+	if s != nil {
+		t.played = s.Played()
+		t.stream = nil
+	}
+	return s
 }
 
 // Cover is the best picture for the song. A YouTube video's own is 4:3 with
@@ -300,10 +332,11 @@ func (t *Track) Played() time.Duration {
 func (t *Track) Cover() string {
 	t.e.mu.Lock()
 	song, cover := t.song, t.cover
-	t.e.mu.Unlock()
 	if cover == nil {
-		cover = t.e.coverAhead(song)
+		cover = t.e.coverAheadWith(t.e.lifeLocked(), song)
+		t.cover = cover
 	}
+	t.e.mu.Unlock()
 	if cover == nil {
 		return song.Thumbnail
 	}
@@ -364,28 +397,38 @@ type Engine struct {
 	guardLinks bool
 	// searchFor is Config.SearchMemory; zero is searchedFor.
 	searchFor time.Duration
+	// senderWait is how long senderClosed waits; zero is senderClosedWait.
+	senderWait time.Duration
+	// songCache keeps played songs' Opus audio on disk when Config.SongCache is set.
+	songCache *audio.Cache
 
-	mu        sync.Mutex
-	ctx       context.Context // the app's lifetime, from Start: music stops with it
-	players   map[snowflake.ID]*player
-	turns     map[snowflake.ID]*sync.Mutex // so joining and leaving a server take turns
-	suggested map[string]suggestion        // by link
-	searched  map[string]search            // by searchKey
-	searching map[string]*searching        // searches on their way, by searchKey
-	radios    map[string]search            // by video ID
-	radioing  map[string]*searching        // radios on their way, by video ID
-	typing    map[typist]*typing           // each typist's last keystroke
+	mu       sync.Mutex
+	ctx      context.Context // the app's lifetime, from Start: music stops with it
+	players  map[snowflake.ID]*player
+	turns    map[snowflake.ID]*turnLock     // so joining and leaving a server take turns; pruned when idle
+	starting map[snowflake.ID]chan struct{} // in-flight cold starts on idle servers, avoiding duplicate ffmpegs
+	// leaving is closed once a server's old voice connection is gone.
+	leaving map[snowflake.ID]chan struct{}
+	// spare is an ffmpeg started while someone types, for their song.
+	spare      *audio.Stream
+	spareTimer *time.Timer
+	sparing    bool      // a spare is starting
+	touched    time.Time // when YouTube's API was last warmed up for someone typing
+	started    bool      // Start was called
+
+	// searchMu guards autocomplete, search, radio, and lookahead caches so
+	// typing work never contends with gapless handovers on mu.
+	searchMu  sync.Mutex
+	suggested map[string]suggestion // by link
+	searched  map[string]search     // by searchKey
+	searching map[string]*searching // searches on their way, by searchKey
+	radios    map[string]search     // by video ID
+	radioing  map[string]*searching // radios on their way, by video ID
+	typing    map[typist]*typing    // each typist's last keystroke
 	// lookedAhead is when the early lookups in the last day asked YouTube,
 	// and lookingAhead how many are asking now.
 	lookedAhead  []time.Time
 	lookingAhead int
-	// leaving is closed once a server's old voice connection is gone.
-	leaving map[snowflake.ID]chan struct{}
-	// spare is an ffmpeg started while someone types, for their song.
-	spare   *audio.Stream
-	sparing bool      // a spare is starting
-	touched time.Time // when YouTube's API was last warmed up for someone typing
-	started bool      // Start was called
 }
 
 // NewClient returns an HTTP client made for the engine, which the app can
@@ -408,12 +451,13 @@ func NewClient() *http.Client {
 	// again cost about 0.25 s on the Pi. SoundCloud's pieces come three at a
 	// time.
 	transport.IdleConnTimeout = 10 * time.Minute
+	transport.MaxIdleConns = 32
 	transport.MaxIdleConnsPerHost = 8
 	return &http.Client{Transport: transport}
 }
 
 // New returns an engine. It fails without Config.Voice or Config.DAVE, or
-// when it can't find ffmpeg, or yt-dlp or Bun when they're given.
+// when it can't find ffmpeg, or yt-dlp (and Bun with it) when they're given.
 func New(cfg Config) (*Engine, error) {
 	switch {
 	case cfg.Voice == nil:
@@ -425,12 +469,16 @@ func New(cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("lullaby: ffmpeg, which every song needs: %w", err)
 	}
-	for _, tool := range []*string{&cfg.YTDLP, &cfg.Bun} {
-		if *tool == "" {
-			continue
-		}
-		if *tool, err = exec.LookPath(*tool); err != nil {
+	if cfg.YTDLP == "" {
+		cfg.Bun = ""
+	} else {
+		if cfg.YTDLP, err = exec.LookPath(cfg.YTDLP); err != nil {
 			return nil, fmt.Errorf("lullaby: %w", err)
+		}
+		if cfg.Bun != "" {
+			if cfg.Bun, err = exec.LookPath(cfg.Bun); err != nil {
+				return nil, fmt.Errorf("lullaby: %w", err)
+			}
 		}
 	}
 	client := cfg.HTTP
@@ -441,6 +489,13 @@ func New(cfg Config) (*Engine, error) {
 		client = netguard.Client(client)
 	}
 	logger := cmp.Or(cfg.Logger, slog.Default())
+	var songCache *audio.Cache
+	if cfg.SongCache != "" {
+		if songCache, err = audio.OpenCache(cfg.SongCache, cfg.SongCacheSize); err != nil {
+			return nil, fmt.Errorf("lullaby: song cache: %w", err)
+		}
+		songCache.Logger = logger
+	}
 	events := cfg.Events
 	if events == nil {
 		events = noEvents{}
@@ -478,9 +533,11 @@ func New(cfg Config) (*Engine, error) {
 		log:        logger,
 		guardLinks: !cfg.AllowPrivateLinks,
 		searchFor:  max(cfg.SearchMemory, 0),
+		songCache:  songCache,
 		ctx:        context.Background(),
 		players:    make(map[snowflake.ID]*player),
-		turns:      make(map[snowflake.ID]*sync.Mutex),
+		turns:      make(map[snowflake.ID]*turnLock),
+		starting:   make(map[snowflake.ID]chan struct{}),
 		suggested:  make(map[string]suggestion),
 		searched:   make(map[string]search),
 		searching:  make(map[string]*searching),
@@ -488,6 +545,9 @@ func New(cfg Config) (*Engine, error) {
 	}
 	// A Spotify song's search is remembered like anyone's typed one.
 	finder.Search = e.search
+	if songCache != nil {
+		finder.Cached = e.cachedSongMeta
+	}
 	return e, nil
 }
 
@@ -646,10 +706,14 @@ func (e *Engine) Remove(guildID snowflake.ID, t *Track) bool {
 		return false
 	}
 	p.queue = slices.Delete(p.queue, i, i+1)
-	stream := t.stream
-	t.stream = nil
+	stream := t.detachStreamLocked()
+	stopPrep := t.stopPrep
+	t.stopPrep = nil
 	p.queueChangedLocked()
 	e.mu.Unlock()
+	if stopPrep != nil {
+		stopPrep()
+	}
 	if stream != nil {
 		stream.Close()
 	}

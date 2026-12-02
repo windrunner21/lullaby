@@ -216,6 +216,36 @@ Copy it to the Pi, with `internal/sources/testdata/` as `testdata/` next to it, 
 
 The answer, `testdata/radio-snooze.json.gz`, was saved from YouTube Music, with the asker's visitor ID taken out and its tracking tokens blanked at the same length. It asks no site for anything.
 
+## Hot-path microbenchmarks (v0.4.0)
+
+In v0.4.0, the audio pipeline, voice frame hot path, disk cache, autocomplete narrowing, link parsing, redaction and JSON decoding were profiled and reworked for lower allocation pressure and zero-copy slab handoff. Measured on 2026-12-02 on an Intel Core Ultra X7 358H (Linux amd64, Go 1.27.4) with `go test -run '^$' -bench . -benchmem ./...`:
+
+| Benchmark | Before (v0.4.0 pre-opt) | After (v0.4.0) | Improvement |
+|---|---|---|---|
+| `BenchmarkOgg` (4-min song, 12,000 frames) | 2.92 ms/op · 3.84 MB · 12,006 allocs | **2.04 ms/op · 3.87 MB · 121 allocs** | 1.43× faster · **99× fewer allocs** (32 KiB frame arenas + `bufio.Peek`) |
+| `BenchmarkCacheRead` (4-min cached song) | 6.10 ms/op · 3.87 MB · 12,025 allocs | **4.81 ms/op · 3.89 MB · 138 allocs** | 1.27× faster · **87× fewer allocs** (32 KiB frame arenas + `bufio.Peek`) |
+| `BenchmarkFetcherTransfer` (4 MiB) | 803 µs (5.22 GB/s) · 14.6 KB · 83 allocs | Read: 763 µs · 7.7 KB · 19 allocs<br>**WriteTo: 389 µs (10.78 GB/s) · 1.9 KB · 17 allocs** | **2.07× faster** · 7.7× less RAM · 4.9× fewer allocs (lock-free global cap + zero-copy `WriteTo`) |
+| `BenchmarkProvideOpusFrame` | 48.73 ns/op · 0 B · 0 allocs | **19.72 ns/op · 0 B · 0 allocs** | **2.47× faster** (lock-free atomic `frames` + copy-on-write `DAVE`) |
+| `BenchmarkDAVEHold` (16-core parallel) | 114.3 ns/op · 0 B · 0 allocs | **75.61 ns/op · 0 B · 0 allocs** | **1.51× faster** (copy-on-write snapshot; rest is inside `dave-go`) |
+| `BenchmarkNarrowed` (1,000 cached searches) | 33.1 µs/op · 12.6 KB · 27 allocs | **5.44 µs/op · 4.1 KB · 1 alloc** | **6.08× faster** · 3.1× less RAM · 27× fewer allocs ($O(L)$ reverse prefix probe + ASCII fold) |
+| `BenchmarkCacheHas` | 397.5 ns/op · 176 B · 3 allocs | **112.7 ns/op · 0 B · 0 allocs** | **3.53× faster** · **0 allocs** (`[32]byte` `noscan` digest keys) |
+| `BenchmarkYouTubeID/watch` | 1,089 ns/op · 592 B · 6 allocs | **100.3 ns/op · 0 B · 0 allocs** | **10.9× faster** · **0 allocs** (linear scanner, no `url.Parse`) |
+| `BenchmarkYouTubeID/query` | 378.9 ns/op · 232 B · 4 allocs | **2.69 ns/op · 0 B · 0 allocs** | **141× faster** · **0 allocs** |
+| `BenchmarkRedactLink/clean_youtube` | 3,702 ns/op · 386 B · 11 allocs | **83.51 ns/op · 0 B · 0 allocs** | **44× faster** · **0 allocs** (regex-free linear scanner) |
+| `BenchmarkRedactLink/clean_thumb` | 1,469 ns/op · 176 B · 4 allocs | **32.19 ns/op · 0 B · 0 allocs** | **46× faster** · **0 allocs** |
+| `BenchmarkRedactLink/secret` | 3,995 ns/op · 604 B · 15 allocs | **489.0 ns/op · 80 B · 1 alloc** | **8.2× faster** · 7.6× less RAM · 15× fewer allocs |
+| `BenchmarkDecode/decode` (566 KB radio) | 2.02 ms/op · 102.6 KB · 1,085 allocs (1,384 in v0.3.2) | **2.04 ms/op · 106.9 KB · 832 allocs** | **−40% allocs vs v0.3.2** (0-alloc `isVideoID`, `parseLength`, 1-run `runs.String`, inline `radioSong`) |
+
+Additional v0.4.0 microbenchmarks in the suite: `BenchmarkCacheMeta` (single-read 512 B stack-buffered header + JSON metadata: `39.4 µs/op`, `1,480 B/op`, `11 allocs/op`) and `BenchmarkParsePlaylist` (201-segment HLS playlist without scanner buffer: `198.7 µs/op`, `94.4 KB/op`, `824 allocs/op`).
+
+### Running them again
+
+```sh
+go test -run '^$' -bench . -benchmem ./...
+```
+
+They ask no site for anything and run offline in a few seconds.
+
 ## Other measurements
 
 Also on the Pi, while the engine was being built, first inside Rem's Little Helper:

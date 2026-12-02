@@ -1,11 +1,18 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,7 +153,10 @@ func TestFindRemembers(t *testing.T) {
 	}
 
 	// A link close to stopping isn't reused, so the song can play to its end.
-	f.kept["https://www.youtube.com/watch?v=LDY_XyxBu8A"] = songs.Song{Audio: songs.Audio{Expires: time.Now().Add(keepFor / 2)}}
+	f.kept["https://www.youtube.com/watch?v=LDY_XyxBu8A"] = keptSong{
+		song:  songs.Song{Audio: songs.Audio{URL: "expiring", Expires: time.Now().Add(keepFor / 2)}},
+		until: time.Now().Add(-keepFor / 2),
+	}
 	f.Find(context.Background(), "https://youtu.be/LDY_XyxBu8A")
 	if len(yt.asked) != 2 {
 		t.Errorf("reused a link with %v left", keepFor/2)
@@ -252,5 +262,385 @@ func TestFindGivesUpWhenCanceled(t *testing.T) {
 	}
 	if len(dl.asked) != 0 {
 		t.Errorf("tried yt-dlp after being canceled")
+	}
+}
+
+func TestFindFresh(t *testing.T) {
+	yt := &fakeLookup{song: songs.Song{Title: "Snooze", Audio: songs.Audio{URL: "old", Expires: time.Now().Add(6 * time.Hour)}}}
+	f := &Finder{youtube: yt}
+	link := "https://youtu.be/LDY_XyxBu8A"
+
+	got, err := f.Find(context.Background(), link)
+	if err != nil || got.Audio.URL != "old" {
+		t.Fatalf("Find = %q, %v; want old", got.Audio.URL, err)
+	}
+	yt.song.Audio.URL = "fresh"
+	got, _, err = f.FindFresh(context.Background(), context.Background(), link, "old")
+	if err != nil || got.Audio.URL != "fresh" {
+		t.Fatalf("FindFresh = %q, %v; want fresh", got.Audio.URL, err)
+	}
+	if len(yt.asked) != 2 {
+		t.Fatalf("asked YouTube %d times, want 2", len(yt.asked))
+	}
+	// Another caller refreshing the same stale URL reuses the fresh one already kept.
+	got, _, err = f.FindFresh(context.Background(), context.Background(), link, "old")
+	if err != nil || got.Audio.URL != "fresh" || len(yt.asked) != 2 {
+		t.Errorf("second FindFresh(old) = %q (%v), asked %d times; want cached fresh", got.Audio.URL, err, len(yt.asked))
+	}
+}
+
+func TestFinderCachedAndKey(t *testing.T) {
+	yt := &fakeLookup{song: songs.Song{
+		ID:    "aaaaaaaaaaa",
+		Link:  songs.WatchLink("aaaaaaaaaaa"),
+		Title: "Live",
+		Audio: songs.Audio{URL: "live-url", Expires: time.Now().Add(6 * time.Hour)},
+	}}
+	f := &Finder{youtube: yt}
+	canonical := songs.WatchLink("aaaaaaaaaaa")
+	if got := f.Key("https://youtu.be/aaaaaaaaaaa?si=abc"); got != canonical {
+		t.Fatalf("Key = %q, want %q", got, canonical)
+	}
+	f.Cached = func(key string) (songs.Song, bool) {
+		if key == canonical {
+			return songs.Song{ID: "aaaaaaaaaaa", Link: canonical, Title: "From Disk"}, true
+		}
+		return songs.Song{}, false
+	}
+
+	got, err := f.Find(context.Background(), "https://youtu.be/aaaaaaaaaaa")
+	if err != nil || got.Title != "From Disk" || len(yt.asked) != 0 {
+		t.Fatalf("Find = %+v (%v), asked %d; want From Disk without asking YouTube", got, err, len(yt.asked))
+	}
+	// FindLive bypasses Cached and fetches live without evicting valid kept entries.
+	got, _, err = f.FindLive(context.Background(), context.Background(), canonical)
+	if err != nil || got.Audio.URL != "live-url" || len(yt.asked) != 1 {
+		t.Fatalf("FindLive = %+v (%v), asked %d; want live-url", got, err, len(yt.asked))
+	}
+	// A second FindLive reuses the live kept entry instead of evicting it.
+	got, _, err = f.FindLive(context.Background(), context.Background(), canonical)
+	if err != nil || got.Audio.URL != "live-url" || len(yt.asked) != 1 {
+		t.Fatalf("second FindLive = %+v (%v), asked %d; want cached live-url", got, err, len(yt.asked))
+	}
+	// FindFresh evicts staleURL and fetches a new live URL.
+	yt.song.Audio.URL = "live-url-2"
+	got, _, err = f.FindFresh(context.Background(), context.Background(), canonical, "live-url")
+	if err != nil || got.Audio.URL != "live-url-2" || len(yt.asked) != 2 {
+		t.Fatalf("FindFresh = %+v (%v), asked %d; want live-url-2", got, err, len(yt.asked))
+	}
+}
+
+func TestFinderFindFreshSharedCancelDoesNotAbortOtherWaiter(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	yt := &funcLookup{fn: func(ctx context.Context, _ string) (songs.Song, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-release:
+			return songs.Song{ID: "aaaaaaaaaaa", Audio: songs.Audio{URL: "fresh", Expires: time.Now().Add(6 * time.Hour)}}, nil
+		case <-ctx.Done():
+			return songs.Song{}, ctx.Err()
+		}
+	}}
+	f := &Finder{youtube: yt}
+	link := songs.WatchLink("aaaaaaaaaaa")
+
+	c1, cancel1 := context.WithCancel(context.Background())
+	err1 := make(chan error, 1)
+	go func() {
+		_, _, err := f.FindFresh(c1, context.Background(), link, "")
+		err1 <- err
+	}()
+	<-entered
+
+	res2 := make(chan songs.Song, 1)
+	err2 := make(chan error, 1)
+	go func() {
+		s, _, err := f.FindFresh(context.Background(), context.Background(), link, "")
+		res2 <- s
+		err2 <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancel1()
+	if err := <-err1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first waiter = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-err2; err != nil {
+		t.Fatalf("second waiter failed after first canceled: %v", err)
+	}
+	if s := <-res2; s.Audio.URL != "fresh" {
+		t.Errorf("second waiter URL = %q, want fresh", s.Audio.URL)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("lookup called %d times, want 1 shared call", n)
+	}
+}
+
+type funcLookup struct {
+	fn func(context.Context, string) (songs.Song, error)
+}
+
+func (f *funcLookup) Lookup(ctx context.Context, link string) (songs.Song, error) {
+	return f.fn(ctx, link)
+}
+
+func TestFinderCatalogCachedStillKeptInMemory(t *testing.T) {
+	cat := &countingCatalog{track: Track{Link: "https://open.spotify.com/track/123", Title: "Snooze", Artists: []string{"SZA"}, Length: 202 * time.Second}}
+	music := &fakeSearch{found: []songs.Song{{ID: "LDY_XyxBu8A", Link: songs.WatchLink("LDY_XyxBu8A"), Title: "Snooze", Artist: "SZA", Length: 202 * time.Second}}}
+	yt := &fakeLookup{}
+	f := &Finder{youtube: yt, music: music, catalogs: []Catalog{cat}}
+	f.Cached = func(key string) (songs.Song, bool) {
+		if key == songs.WatchLink("LDY_XyxBu8A") {
+			return songs.Song{ID: "LDY_XyxBu8A", Link: key, Title: "Snooze", Length: 202 * time.Second}, true
+		}
+		return songs.Song{}, false
+	}
+
+	for range 2 {
+		s, err := f.Find(context.Background(), "https://open.spotify.com/track/123?si=abc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.ID != "LDY_XyxBu8A" || s.Title != "Snooze" {
+			t.Fatalf("got %+v", s)
+		}
+	}
+	if cat.calls != 1 {
+		t.Errorf("catalog called %d times across 2 plays, want 1", cat.calls)
+	}
+	if len(yt.asked) != 0 {
+		t.Errorf("YouTube asked %d times, want 0", len(yt.asked))
+	}
+}
+
+type countingCatalog struct {
+	track Track
+	calls int
+}
+
+func (*countingCatalog) Owns(link string) bool { return strings.Contains(link, "open.spotify.com") }
+func (*countingCatalog) Key(link string) (string, bool) {
+	if strings.Contains(link, "/track/123") {
+		return "spotify:123", true
+	}
+	return "", false
+}
+func (c *countingCatalog) Track(context.Context, string) (Track, error) {
+	c.calls++
+	return c.track, nil
+}
+
+func TestFinderFindLiveEmptyURLDoesNotRecurse(t *testing.T) {
+	var calls atomic.Int32
+	sc := &funcLookup{fn: func(context.Context, string) (songs.Song, error) {
+		calls.Add(1)
+		return songs.Song{Title: "Empty"}, nil
+	}}
+	f := &Finder{soundcloud: sc}
+	link := "https://soundcloud.com/someone/empty"
+	if _, _, err := f.FindLive(context.Background(), context.Background(), link); !errors.Is(err, songs.ErrNoAudio) {
+		t.Fatalf("FindLive(empty URL) = %v, want ErrNoAudio", err)
+	}
+	if _, _, err := f.FindFresh(context.Background(), context.Background(), link, ""); !errors.Is(err, songs.ErrNoAudio) {
+		t.Fatalf("FindFresh(empty URL) = %v, want ErrNoAudio", err)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Errorf("lookup called %d times, want 2 (1 each, no retry loop)", n)
+	}
+}
+
+func TestFinderSignedInNotCacheableAndPeek(t *testing.T) {
+	yt := &fakeLookup{err: songs.ErrBotCheck}
+	signedIn := &fakeLookup{song: songs.Song{
+		ID:    "LDY_XyxBu8A",
+		Link:  songs.WatchLink("LDY_XyxBu8A"),
+		Title: "Account Only",
+		Audio: songs.Audio{URL: "https://audio.invalid/a", Expires: time.Now().Add(6 * time.Hour)},
+	}}
+	f := &Finder{youtube: yt, signedIn: signedIn}
+	link := songs.WatchLink("LDY_XyxBu8A")
+	_, cacheable, err := f.FindTrack(context.Background(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cacheable {
+		t.Error("signedIn YouTube result should not be cacheable")
+	}
+	// Remembered private song must remain non-cacheable and hidden from Peek.
+	_, cacheable, err = f.FindTrack(context.Background(), link)
+	if err != nil || cacheable {
+		t.Errorf("second FindTrack = cacheable %v (%v), want false", cacheable, err)
+	}
+	if _, ok := f.Peek(link); ok {
+		t.Error("Peek exposed a private signed-in song")
+	}
+
+	// Non-private song is cacheable and visible via Peek.
+	pub := &Finder{youtube: &fakeLookup{song: songs.Song{
+		ID:    "aaaaaaaaaaa",
+		Link:  songs.WatchLink("aaaaaaaaaaa"),
+		Title: "Public",
+		Audio: songs.Audio{URL: "https://audio.invalid/p", Expires: time.Now().Add(6 * time.Hour)},
+	}}}
+	_, cacheable, err = pub.FindTrack(context.Background(), songs.WatchLink("aaaaaaaaaaa"))
+	if err != nil || !cacheable {
+		t.Fatalf("public FindTrack = cacheable %v (%v), want true", cacheable, err)
+	}
+	if got, ok := pub.Peek(songs.WatchLink("aaaaaaaaaaa")); !ok || got.ID != "aaaaaaaaaaa" {
+		t.Errorf("Peek(public) = %+v, %v", got, ok)
+	}
+}
+
+func TestFinderPrivateFallbackAuthHeadersAndShortLinkLogs(t *testing.T) {
+	t.Run("private SoundCloud keeps private across yt-dlp fallback", func(t *testing.T) {
+		var srvURL string
+		privTrack := strings.Replace(soundcloudTrack, `"policy": "ALLOW"`, `"policy": "ALLOW", "sharing": "private"`, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/":
+				io.WriteString(w, `<html><script crossorigin src="`+srvURL+`/a.js"></script></html>`)
+			case r.URL.Path == "/a.js":
+				io.WriteString(w, `client_id:"abcdefghijklmnopqrstuvwxyz012345"`)
+			case r.URL.Path == "/resolve":
+				io.WriteString(w, strings.ReplaceAll(privTrack, "SERVER", srvURL))
+			case strings.HasPrefix(r.URL.Path, "/media/"):
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		sc := NewSoundCloud(srv.Client(), srvURL, srvURL)
+		dl := &fakeLookup{song: songs.Song{
+			Link:  "https://soundcloud.com/someone/a-song",
+			Title: "Private",
+			Audio: songs.Audio{URL: "https://audio.invalid/a", Expires: time.Now().Add(6 * time.Hour)},
+		}}
+		f := &Finder{soundcloud: sc, ytdlp: dl}
+		_, cacheable, err := f.FindTrack(context.Background(), "https://soundcloud.com/someone/a-song")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cacheable {
+			t.Error("private SoundCloud track became cacheable after yt-dlp fallback")
+		}
+	})
+
+	t.Run("generic yt-dlp with auth headers is not cacheable", func(t *testing.T) {
+		for _, hdr := range []http.Header{
+			{"Authorization": {"Bearer secret"}},
+			{"Cookie": {"session=secret"}},
+		} {
+			dl := &fakeLookup{song: songs.Song{
+				Link:  "https://music.invalid/track",
+				Title: "Auth",
+				Audio: songs.Audio{URL: "https://audio.invalid/a", Header: hdr, Expires: time.Now().Add(6 * time.Hour)},
+			}}
+			f := &Finder{ytdlp: dl}
+			_, cacheable, err := f.FindTrack(context.Background(), "https://music.invalid/track")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cacheable {
+				t.Errorf("yt-dlp result with %v header was marked cacheable", hdr)
+			}
+		}
+	})
+
+	t.Run("on.soundcloud.com short path is redacted in fallback logs", func(t *testing.T) {
+		var log bytes.Buffer
+		f := &Finder{
+			Logger:     slog.New(slog.NewTextHandler(&log, nil)),
+			soundcloud: &fakeLookup{err: errors.New(`Get "https://on.soundcloud.com/OpaqueSecretPath": timeout`)},
+			ytdlp: &fakeLookup{song: songs.Song{
+				Link:  "https://soundcloud.com/someone/secret",
+				Title: "Secret",
+				Audio: songs.Audio{URL: "https://audio.invalid/a"},
+			}},
+		}
+		_, cacheable, err := f.FindTrack(context.Background(), "https://on.soundcloud.com/OpaqueSecretPath")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cacheable {
+			t.Error("on.soundcloud.com yt-dlp fallback was marked cacheable")
+		}
+		if strings.Contains(log.String(), "OpaqueSecretPath") {
+			t.Errorf("fallback log leaked short link path: %s", log.String())
+		}
+	})
+}
+
+func TestYTDLPConcurrencyCap(t *testing.T) {
+	var inFlight, peak atomic.Int32
+	release := make(chan struct{})
+	y := NewYTDLP("yt-dlp", "", "")
+	y.run = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		cur := inFlight.Add(1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		select {
+		case <-release:
+			return []byte(`{"title":"ok","url":"https://audio.invalid/a","protocol":"https","duration":2}`), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	errs := make(chan error, maxYTDLP+2)
+	for i := range maxYTDLP + 1 {
+		go func() {
+			_, err := y.Lookup(context.Background(), fmt.Sprintf("https://example.invalid/%d", i))
+			errs <- err
+		}()
+	}
+	// Wait until all maxYTDLP slots are busy.
+	for deadline := time.Now().Add(2 * time.Second); inFlight.Load() < maxYTDLP; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("only %d in flight, want %d", inFlight.Load(), maxYTDLP)
+		}
+	}
+	// Another caller with a short context cancels cleanly while waiting for a slot.
+	cctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := y.Lookup(cctx, "https://example.invalid/impatient"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("impatient Lookup = %v, want DeadlineExceeded", err)
+	}
+	close(release)
+	for range maxYTDLP + 1 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p := peak.Load(); p > maxYTDLP {
+		t.Errorf("peak concurrent yt-dlp = %d, exceeds cap %d", p, maxYTDLP)
+	}
+}
+
+func TestFinderKeptEvictsFractionInsteadOfClear(t *testing.T) {
+	f := &Finder{}
+	now := time.Now()
+	for i := range maxKept {
+		f.keep(fmt.Sprintf("k%d", i), songs.Song{
+			Audio: songs.Audio{URL: "u", Expires: now.Add(time.Duration(2+i) * time.Hour)},
+		}, false)
+	}
+	// Adding one more past maxKept evicts ~10% oldest, keeping the newest ~90%.
+	f.keep("newest", songs.Song{Audio: songs.Audio{URL: "u", Expires: now.Add(999 * time.Hour)}}, false)
+	f.mu.Lock()
+	gotLen := len(f.kept)
+	_, hasOldest := f.kept["k0"]
+	_, hasHot := f.kept[fmt.Sprintf("k%d", maxKept-1)]
+	f.mu.Unlock()
+	if hasOldest || !hasHot || gotLen < maxKept-maxKept/5 {
+		t.Errorf("kept after overflow: len=%d hasOldest=%v hasHot=%v; want ~10%% oldest evicted", gotLen, hasOldest, hasHot)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -211,4 +212,184 @@ func TestIsSoundCloud(t *testing.T) {
 			t.Errorf("IsSoundCloud(%q) = %v, want %v", in, got, want)
 		}
 	}
+}
+
+func TestSoundCloudConcurrentKeyRefresh(t *testing.T) {
+	var pages atomic.Int32
+	var mu sync.Mutex
+	key := "abcdefghijklmnopqrstuvwxyz012345"
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enterOnce sync.Once
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cur := key
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/":
+			n := pages.Add(1)
+			if n == 2 {
+				enterOnce.Do(func() { close(entered) })
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			io.WriteString(w, `<html><script crossorigin src="`+srvURL+`/assets/1.js"></script></html>`)
+		case r.URL.Path == "/assets/1.js":
+			io.WriteString(w, `client_id:"`+cur+`"`)
+		case r.URL.Query().Get("client_id") != cur:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		case r.URL.Path == "/resolve":
+			io.WriteString(w, strings.ReplaceAll(soundcloudTrack, "SERVER", srvURL))
+		case strings.HasPrefix(r.URL.Path, "/media/"):
+			io.WriteString(w, `{"url": "https://cdn.invalid/playlist.m3u8"}`)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	sc := NewSoundCloud(srv.Client(), srv.URL, srv.URL)
+	if err := sc.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	key = "ZYXWVUTSRQPONMLKJIHGFEDCBA987654"
+	mu.Unlock()
+
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := sc.Lookup(context.Background(), "https://soundcloud.com/someone/a-song")
+			errs <- err
+		}()
+	}
+	<-entered
+	// A caller whose context cancels stops waiting instead of blocking on the scrape.
+	impatient, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := sc.clientID(impatient, ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("impatient caller = %v, want context.Canceled", err)
+	}
+	close(release)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := pages.Load(); n != 2 {
+		t.Errorf("scraped the website %d times, want twice total", n)
+	}
+}
+
+func TestSoundCloudTranscodingQueryPreserved(t *testing.T) {
+	withToken := strings.Replace(soundcloudTrack,
+		`/aac_96k/stream/hls`,
+		`/aac_96k/stream/hls?secret_token=s-abc`, 1)
+	var gotToken, gotAuth, gotKey string
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/":
+			io.WriteString(w, `<html><script crossorigin src="`+srvURL+`/a.js"></script></html>`)
+		case r.URL.Path == "/a.js":
+			io.WriteString(w, `client_id:"abcdefghijklmnopqrstuvwxyz012345"`)
+		case r.URL.Path == "/resolve":
+			io.WriteString(w, strings.ReplaceAll(withToken, "SERVER", srvURL))
+		case strings.HasPrefix(r.URL.Path, "/media/"):
+			q := r.URL.Query()
+			gotToken, gotAuth, gotKey = q.Get("secret_token"), q.Get("track_authorization"), q.Get("client_id")
+			io.WriteString(w, `{"url": "https://cdn.invalid/playlist.m3u8"}`)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	sc := NewSoundCloud(srv.Client(), srv.URL, srv.URL)
+	if _, err := sc.Lookup(context.Background(), "https://soundcloud.com/someone/a-song"); err != nil {
+		t.Fatal(err)
+	}
+	if gotToken != "s-abc" || gotAuth != "auth-token" || gotKey != "abcdefghijklmnopqrstuvwxyz012345" {
+		t.Errorf("query params = secret_token=%q track_authorization=%q client_id=%q", gotToken, gotAuth, gotKey)
+	}
+}
+
+func TestSoundCloudEmptyStreamURLAndPrivateDetection(t *testing.T) {
+	t.Run("empty stream URL returns ErrNoAudio", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/":
+				io.WriteString(w, `<html><script crossorigin src="`+srvURL+`/a.js"></script></html>`)
+			case r.URL.Path == "/a.js":
+				io.WriteString(w, `client_id:"abcdefghijklmnopqrstuvwxyz012345"`)
+			case r.URL.Path == "/resolve":
+				io.WriteString(w, strings.ReplaceAll(soundcloudTrack, "SERVER", srvURL))
+			case strings.HasPrefix(r.URL.Path, "/media/"):
+				io.WriteString(w, `{}`)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+		sc := NewSoundCloud(srv.Client(), srv.URL, srv.URL)
+		if _, err := sc.Lookup(context.Background(), "https://soundcloud.com/someone/a-song"); !errors.Is(err, songs.ErrNoAudio) {
+			t.Errorf("Lookup(empty stream url) = %v, want ErrNoAudio", err)
+		}
+	})
+
+	t.Run("private short link and sharing=private", func(t *testing.T) {
+		var srvURL string
+		privTrack := strings.Replace(soundcloudTrack, `"policy": "ALLOW"`, `"policy": "ALLOW", "sharing": "private"`, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/":
+				io.WriteString(w, `<html><script crossorigin src="`+srvURL+`/a.js"></script></html>`)
+			case r.URL.Path == "/a.js":
+				io.WriteString(w, `client_id:"abcdefghijklmnopqrstuvwxyz012345"`)
+			case r.URL.Path == "/short-secret":
+				http.Redirect(w, r, "https://soundcloud.com/someone/a-song/s-Secret999", http.StatusFound)
+			case r.URL.Path == "/resolve":
+				if strings.Contains(r.URL.Query().Get("url"), "s-Secret999") {
+					io.WriteString(w, strings.ReplaceAll(soundcloudTrack, "SERVER", srvURL))
+					return
+				}
+				io.WriteString(w, strings.ReplaceAll(privTrack, "SERVER", srvURL))
+			case strings.HasPrefix(r.URL.Path, "/media/"):
+				io.WriteString(w, `{"url": "https://cdn.invalid/playlist.m3u8"}`)
+			}
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		addr := strings.TrimPrefix(srvURL, "http://")
+		local := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		}}
+		sc := NewSoundCloud(local, srvURL, srvURL)
+
+		song, private, err := sc.lookupPrivate(context.Background(), "http://on.soundcloud.com/short-secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !private {
+			t.Error("short link redirecting to /s-Secret999 wasn't marked private")
+		}
+		if strings.Contains(song.Link, "s-Secret999") {
+			t.Errorf("song.Link leaked share token: %q", song.Link)
+		}
+
+		_, private, err = sc.lookupPrivate(context.Background(), "https://soundcloud.com/someone/a-song")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !private {
+			t.Error("track with sharing=private wasn't marked private")
+		}
+	})
 }

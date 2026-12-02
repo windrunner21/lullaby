@@ -36,6 +36,20 @@ func TestNewNeedsVoiceAndDAVE(t *testing.T) {
 	}
 }
 
+func TestNewIgnoresBunWithoutYTDLP(t *testing.T) {
+	ffmpeg := silentEncoder(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	if _, err := New(Config{Voice: quietManager(), DAVE: NewDAVE(), FFmpeg: ffmpeg, Bun: missing}); err != nil {
+		t.Fatalf("New with missing Bun and no YTDLP failed: %v", err)
+	}
+	if _, err := New(Config{Voice: quietManager(), DAVE: NewDAVE(), FFmpeg: ffmpeg, YTDLP: ffmpeg, Bun: missing}); err == nil {
+		t.Error("New with YTDLP and missing Bun unexpectedly succeeded")
+	}
+	if _, err := New(Config{Voice: quietManager(), DAVE: NewDAVE(), FFmpeg: ffmpeg, YTDLP: missing}); err == nil {
+		t.Error("New with missing YTDLP unexpectedly succeeded")
+	}
+}
+
 // lockedBuffer is a log anyone may write to at once.
 type lockedBuffer struct {
 	mu  sync.Mutex
@@ -113,7 +127,7 @@ func TestPlayStopsWaitingWithItsContext(t *testing.T) {
 
 	close(release)
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if song, err := e.find(context.Background(), link); err == nil && song.Title == "Snooze" {
+		if song, _, err := e.find(context.Background(), link); err == nil && song.Title == "Snooze" {
 			break
 		}
 		if time.Now().After(deadline) {

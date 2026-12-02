@@ -1,8 +1,10 @@
 package lullaby
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"sync"
@@ -10,7 +12,13 @@ import (
 
 	"github.com/disgoorg/disgo/voice"
 	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/windrunner21/lullaby/internal/audio"
 )
+
+// senderClosedWait is how long senderClosed waits before deciding disgo's
+// audio sender died on a still-open connection rather than during a close.
+const senderClosedWait = 100 * time.Millisecond
 
 // Stop stops the music in a server and leaves voice, in the background. It
 // returns the song that was playing, if any, and whether the player was in
@@ -54,9 +62,12 @@ func (e *Engine) Moved(guildID, channelID snowflake.ID) {
 func (e *Engine) stopAll() {
 	e.mu.Lock()
 	guilds := slices.Collect(maps.Keys(e.players))
-	spare := e.spare
-	e.spare = nil
+	spare, timer := e.spare, e.spareTimer
+	e.spare, e.spareTimer = nil, nil
 	e.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	if spare != nil {
 		spare.Close()
 	}
@@ -89,16 +100,34 @@ func (e *Engine) take(guildID snowflake.ID, want func(*player) bool) *player {
 	if p.idle != nil {
 		p.idle.Stop()
 	}
-	for _, t := range append([]*Track{p.playing}, p.queue...) {
-		if t != nil && t.stream != nil {
-			t.stream.Close()
+	var stopPreps []context.CancelFunc
+	var streams []*audio.Stream
+	stopTrack := func(t *Track) {
+		if t == nil {
+			return
+		}
+		if t.stopPrep != nil {
+			stopPreps = append(stopPreps, t.stopPrep)
+			t.stopPrep = nil
+		}
+		if s := t.detachStreamLocked(); s != nil {
+			streams = append(streams, s)
 		}
 	}
+	stopTrack(p.playing)
+	for _, t := range p.queue {
+		stopTrack(t)
+	}
+	p.queueChangedLocked()
 	var gone func()
 	if p.conn != nil { // still joining otherwise: join hangs up itself once it sees the music was stopped
 		gone = e.leavingLocked(guildID)
 	}
 	e.mu.Unlock()
+	for _, stop := range stopPreps {
+		stop()
+	}
+	closeStreams(streams)
 	if gone != nil {
 		go func() {
 			e.hangUp(guildID, p.conn)
@@ -140,19 +169,23 @@ func (e *Engine) join(ctx context.Context, guildID, channelID snowflake.ID, idle
 		p = &player{channelID: channelID, joined: make(chan struct{})}
 		e.players[guildID] = p
 	}
-	turn := e.turn(guildID)
-	old := e.leaving[guildID]
-	e.mu.Unlock()
 	if ok {
+		e.mu.Unlock()
 		<-p.joined
 		return p, p.joinErr
 	}
+	turn := e.acquireTurnLocked(guildID)
+	old := e.leaving[guildID]
+	e.mu.Unlock()
 
 	if old != nil {
 		<-old // at most leaveTimeout
 	}
-	turn.Lock()
-	defer turn.Unlock()
+	turn.mu.Lock()
+	defer func() {
+		turn.mu.Unlock()
+		e.releaseTurn(guildID, turn)
+	}()
 	e.mu.Lock()
 	if e.players[guildID] != p {
 		// Stopped while the old connection went: there's nothing to join for,
@@ -177,8 +210,9 @@ func (e *Engine) join(ctx context.Context, guildID, channelID snowflake.ID, idle
 	case err == nil && current:
 		p.conn = conn
 		p.frames = &frames{
-			hold:  func() bool { return e.dave.hold(guildID) },
-			moved: func(from, to opus) { e.moved(guildID, from, to) },
+			hold:   func() bool { return e.dave.hold(guildID) },
+			moved:  func(from, to opus) { e.moved(guildID, from, to) },
+			closed: func() { go e.senderClosed(guildID, p) },
 		}
 		conn.SetOpusFrameProvider(p.frames)
 		p.idle = time.AfterFunc(idle, func() { e.leaveIfIdle(guildID, p) })
@@ -196,13 +230,41 @@ func (e *Engine) join(ctx context.Context, guildID, channelID snowflake.ID, idle
 	return p, err
 }
 
+// senderClosed leaves voice when disgo's audio sender stops while the
+// connection stays open. In disgo v0.20.0, reopening a closed voice gateway
+// closes UDP without restarting the sender, which closes its frame provider
+// and would otherwise leave the player wedged in silence.
+func (e *Engine) senderClosed(guildID snowflake.ID, p *player) {
+	life := e.life()
+	if life.Err() != nil {
+		return
+	}
+	timer := time.NewTimer(cmp.Or(e.senderWait, senderClosedWait))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-life.Done():
+		return
+	}
+	if p.conn.ChannelID() == nil || (e.conns != nil && e.conns.GetConn(guildID) != p.conn) {
+		return // disconnected, or conn is already closing: Disconnected handles it
+	}
+	if left := e.take(guildID, func(q *player) bool { return q == p }); left != nil {
+		e.logger().Warn("voice sender stopped unexpectedly, leaving voice", slog.String("guild", guildID.String()))
+		e.events.Left(guildID, left.playing)
+	}
+}
+
 // hangUp leaves voice and closes the connection's encryption session.
 func (e *Engine) hangUp(guildID snowflake.ID, conn voice.Conn) {
 	e.mu.Lock()
-	turn := e.turn(guildID)
+	turn := e.acquireTurnLocked(guildID)
 	e.mu.Unlock()
-	turn.Lock()
-	defer turn.Unlock()
+	turn.mu.Lock()
+	defer func() {
+		turn.mu.Unlock()
+		e.releaseTurn(guildID, turn)
+	}()
 	e.closeConn(guildID, conn)
 }
 
@@ -214,14 +276,32 @@ func (e *Engine) closeConn(guildID snowflake.ID, conn voice.Conn) {
 	e.dave.forget(guildID, conn)
 }
 
-// turn returns a server's turn lock. disgo's voice manager knows connections
-// by server, so closing an old one while a new one opens would lose the new
-// one. e.mu must be held.
-func (e *Engine) turn(guildID snowflake.ID) *sync.Mutex {
+type turnLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// acquireTurnLocked returns the server's ref-counted turn lock so joining and
+// leaving take turns, creating it if needed. Pair with releaseTurn. e.mu must
+// be held.
+func (e *Engine) acquireTurnLocked(guildID snowflake.ID) *turnLock {
+	if e.turns == nil {
+		e.turns = make(map[snowflake.ID]*turnLock)
+	}
 	t, ok := e.turns[guildID]
 	if !ok {
-		t = &sync.Mutex{}
+		t = &turnLock{}
 		e.turns[guildID] = t
 	}
+	t.refs++
 	return t
+}
+
+func (e *Engine) releaseTurn(guildID snowflake.ID, t *turnLock) {
+	e.mu.Lock()
+	t.refs--
+	if t.refs == 0 && e.turns[guildID] == t {
+		delete(e.turns, guildID)
+	}
+	e.mu.Unlock()
 }

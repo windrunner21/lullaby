@@ -261,3 +261,21 @@ func TestStartWithoutFFmpeg(t *testing.T) {
 		t.Error("Start with a missing ffmpeg worked")
 	}
 }
+
+func TestFeedAfterCloseClosesAudio(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "ffmpeg")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec cat > /dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Start(context.Background(), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	r, w := io.Pipe()
+	defer w.Close()
+	s.Feed(r)
+	if _, err := w.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("write after Feed on closed stream = %v, want io.ErrClosedPipe", err)
+	}
+}

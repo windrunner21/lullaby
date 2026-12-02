@@ -26,11 +26,11 @@ func TestQueueOrder(t *testing.T) {
 	song := func(title string) *Track { return &Track{song: songs.Song{Title: title, Artist: "SZA"}} }
 
 	for i, title := range []string{"Snooze", "Kill Bill", "Saturn"} {
-		if place, err := e.insert(p, song(title), false); err != nil || place != i+1 {
+		if place, _, err := e.insert(p, song(title), false); err != nil || place != i+1 {
 			t.Fatalf("%s went in at %d (%v), want %d", title, place, err, i+1)
 		}
 	}
-	if place, _ := e.insert(p, song("Good Days"), true); place != 1 {
+	if place, _, _ := e.insert(p, song("Good Days"), true); place != 1 {
 		t.Errorf("a song asked for next went in at %d, want 1", place)
 	}
 	var order []string
@@ -47,7 +47,7 @@ func TestQueueOrder(t *testing.T) {
 	for len(p.queue) < MaxQueue {
 		p.queue = append(p.queue, song("filler"))
 	}
-	if _, err := e.insert(p, song("one too many"), false); !errors.Is(err, ErrFull) {
+	if _, _, err := e.insert(p, song("one too many"), false); !errors.Is(err, ErrFull) {
 		t.Errorf("a song past %d: %v, want ErrFull", MaxQueue, err)
 	}
 }
@@ -70,7 +70,7 @@ func TestAutoplayWaitsBehind(t *testing.T) {
 		{song("picked too", true), false, 5},
 		{song("Saturn", false), false, 4},
 	} {
-		if place, err := e.insert(p, add.t, add.next); err != nil || place != add.place {
+		if place, _, err := e.insert(p, add.t, add.next); err != nil || place != add.place {
 			t.Errorf("%s went in at %d (%v), want %d", add.t.song.Title, place, err, add.place)
 		}
 	}
@@ -129,8 +129,9 @@ func TestPickWaitsBehindALateHandover(t *testing.T) {
 	e.players[1] = p
 	pick := &Track{song: songs.Song{Title: "picked"}, autoplay: true, stream: bufferedStream(t, encoder)}
 	e.mu.Lock()
-	place, err := e.pickLocked(context.Background(), 1, p, pick, false)
+	place, displaced, err := e.pickLocked(context.Background(), 1, p, pick, false)
 	e.mu.Unlock()
+	closeStreams(displaced)
 	if err != nil || place != 2 {
 		t.Errorf("the pick went in at %d, %v; want it behind the song waiting", place, err)
 	}
@@ -153,9 +154,10 @@ func TestPickCalledOff(t *testing.T) {
 	cancel()
 	pick := &Track{song: songs.Song{Title: "picked"}, autoplay: true, stream: bufferedStream(t, silentEncoder(t))}
 	e.mu.Lock()
-	_, err := e.pickLocked(off, 1, p, pick, false)
+	_, displaced, err := e.pickLocked(off, 1, p, pick, false)
 	playing, waiting := p.playing, len(p.queue)
 	e.mu.Unlock()
+	closeStreams(displaced)
 	if !errors.Is(err, context.Canceled) || playing != nil || waiting != 0 {
 		t.Errorf("a pick called off: %v, playing %v, %d waiting; want it nowhere", err, playing, waiting)
 	}
@@ -301,8 +303,9 @@ func TestAskingAheadOfAPickTakingOver(t *testing.T) {
 	inserted, sent := make(chan struct{}), make(chan struct{})
 	go func() {
 		e.mu.Lock()
-		e.insert(p, &Track{song: songs.Song{Title: "asked for"}}, false)
+		_, displaced, _ := e.insert(p, &Track{song: songs.Song{Title: "asked for"}}, false)
 		e.mu.Unlock()
+		closeStreams(displaced)
 		close(inserted)
 	}()
 	<-closing.entered
@@ -324,11 +327,12 @@ func TestAskingAheadOfAPickTakingOver(t *testing.T) {
 // come at once.
 func slowSong(t *testing.T) (song songs.Song, client *http.Client, slow chan struct{}, release func()) {
 	slow, released := make(chan struct{}), make(chan struct{})
+	enter := sync.OnceFunc(func() { close(slow) })
 	release = sync.OnceFunc(func() { close(released) })
 	t.Cleanup(release)
 	client = &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/slow.m3u8" {
-			close(slow)
+			enter()
 			select {
 			case <-released:
 			case <-r.Context().Done():
@@ -771,8 +775,9 @@ func TestNextKeepsTheSongThatTookOver(t *testing.T) {
 	p := &player{playing: &Track{stream: a}, queue: []*Track{{song: songs.Song{Title: "B"}, stream: b}}, frames: fr}
 	e := &Engine{}
 	e.mu.Lock()
-	_, err := e.insert(p, &Track{song: songs.Song{Title: "C"}}, true)
+	_, displaced, err := e.insert(p, &Track{song: songs.Song{Title: "C"}}, true)
 	e.mu.Unlock()
+	closeStreams(displaced)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -794,9 +799,7 @@ func TestHandoffUnpauses(t *testing.T) {
 	e.mu.Lock()
 	playing, paused := p.playing, p.paused
 	e.mu.Unlock()
-	p.frames.mu.Lock()
-	framesPaused := p.frames.paused
-	p.frames.mu.Unlock()
+	framesPaused := p.frames.paused.Load()
 	if playing == nil || playing.song.Title != "B" || paused || framesPaused {
 		t.Errorf("playing %v, paused %v, frames paused %v; want B playing, not paused", playing, paused, framesPaused)
 	}
@@ -1028,5 +1031,64 @@ func TestAdvancePreparesBeforeTheApp(t *testing.T) {
 	e.mu.Unlock()
 	if !ready {
 		t.Fatal("the song after waited for the app")
+	}
+}
+
+func TestStopWakesAdvanceAndCancelsPrep(t *testing.T) {
+	entered, canceled := make(chan struct{}), make(chan struct{})
+	client := &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/slow.m3u8" {
+			close(entered)
+			<-r.Context().Done()
+			close(canceled)
+			return nil, r.Context().Err()
+		}
+		return answer200("audio"), nil
+	})}
+	e, p := joinedPlayer(t, client)
+	e.mu.Lock()
+	p.queue = []*Track{{song: songs.Song{Title: "slow", Audio: songs.Audio{URL: "https://audio.invalid/slow.m3u8", Playlist: true}}}}
+	e.mu.Unlock()
+
+	advanced := make(chan struct{})
+	go func() {
+		e.advance(1)
+		close(advanced)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("preparation never started")
+	}
+	advanceWaiting(t, e, p)
+
+	e.Stop(1)
+	select {
+	case <-advanced:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not wake advance")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not cancel the in-flight preparation")
+	}
+}
+
+func TestAdvanceClearsPoppedTrack(t *testing.T) {
+	encoder := silentEncoder(t)
+	a := &Track{song: songs.Song{Title: "A"}, stream: bufferedStream(t, encoder)}
+	b := &Track{song: songs.Song{Title: "B"}, stream: bufferedStream(t, encoder)}
+	p := &player{conn: &quietConn{}, frames: &frames{}, idle: time.NewTimer(time.Hour), queue: []*Track{a, b}}
+	defer p.idle.Stop()
+	e := &Engine{ctx: context.Background(), players: map[snowflake.ID]*player{1: p}, events: app{}}
+	e.advance(1)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(p.queue) != 1 || p.queue[0] != b {
+		t.Fatalf("queue = %v, want [B]", p.queue)
+	}
+	if backing := p.queue[:cap(p.queue)]; backing[1] != nil {
+		t.Error("popped track reference was retained in queue backing array")
 	}
 }

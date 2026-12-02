@@ -2,7 +2,9 @@ package lullaby
 
 import (
 	"log/slog"
+	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/disgoorg/godave"
 	"github.com/disgoorg/snowflake/v2"
@@ -15,6 +17,9 @@ import (
 type DAVE struct {
 	mu       sync.Mutex
 	sessions map[snowflake.ID]daveSession
+	// snap holds an immutable copy of sessions so hold() on the 20 ms audio
+	// hot path reads lock-free without cross-core RWMutex contention.
+	snap atomic.Pointer[map[snowflake.ID]daveSession]
 }
 
 type daveSession struct {
@@ -25,6 +30,11 @@ type daveSession struct {
 // NewDAVE returns a DAVE with no sessions yet.
 func NewDAVE() *DAVE {
 	return &DAVE{sessions: make(map[snowflake.ID]daveSession)}
+}
+
+func (d *DAVE) publishLocked() {
+	cp := maps.Clone(d.sessions)
+	d.snap.Store(&cp)
 }
 
 // Create makes the session for a new voice connection. It's the
@@ -39,6 +49,7 @@ func (d *DAVE) Create(logger *slog.Logger, userID godave.UserID, callbacks godav
 	d.mu.Lock()
 	old, had := d.sessions[conn.GuildID()]
 	d.sessions[conn.GuildID()] = daveSession{conn: callbacks, Session: s}
+	d.publishLocked()
 	d.mu.Unlock()
 	if had {
 		old.Close()
@@ -47,7 +58,7 @@ func (d *DAVE) Create(logger *slog.Logger, userID godave.UserID, callbacks godav
 }
 
 // roomy hands dave-go the whole buffer disgo made for an encrypted frame.
-// disgo v0.19.6 grows the buffer's capacity for a big frame but passes it at
+// disgo v0.20.0 grows the buffer's capacity for a big frame but passes it at
 // its old length of 512, which dave-go reads as too small. Every frame over
 // about 490 bytes was dropped, and songs stuttered.
 type roomy struct{ *session.Session }
@@ -59,9 +70,11 @@ func (r roomy) Encrypt(ssrc uint32, frame, encrypted []byte) (int, error) {
 // hold reports whether a server's frames should wait, because its encryption
 // is still being set up.
 func (d *DAVE) hold(guildID snowflake.ID) bool {
-	d.mu.Lock()
-	s, ok := d.sessions[guildID]
-	d.mu.Unlock()
+	m := d.snap.Load()
+	if m == nil {
+		return false
+	}
+	s, ok := (*m)[guildID]
 	return ok && s.ShouldHoldFrames()
 }
 
@@ -72,6 +85,7 @@ func (d *DAVE) forget(guildID snowflake.ID, conn any) {
 	s, ok := d.sessions[guildID]
 	if ok && s.conn == conn {
 		delete(d.sessions, guildID)
+		d.publishLocked()
 	}
 	d.mu.Unlock()
 	if ok && s.conn == conn {

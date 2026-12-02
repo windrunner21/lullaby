@@ -31,6 +31,10 @@ func (e *Engine) JoinEarly(guildID, channelID snowflake.ID) {
 // API, which Go closes when it's been unused for a while.
 func (e *Engine) GetReady() {
 	e.mu.Lock()
+	if e.lifeLocked().Err() != nil {
+		e.mu.Unlock()
+		return
+	}
 	touch := time.Since(e.touched) > touchEvery
 	if touch {
 		e.touched = time.Now()
@@ -52,37 +56,53 @@ func (e *Engine) GetReady() {
 // found at once, like one played before, the lookup no longer hides the
 // 95 ms ffmpeg takes to start. Unused after earlyFor, it's closed.
 func (e *Engine) startSpare() {
-	s, err := audio.Start(e.life(), e.ffmpeg)
-	e.mu.Lock()
-	e.sparing = false
-	if err == nil {
-		e.spare = s
+	life := e.life()
+	if life.Err() != nil {
+		e.mu.Lock()
+		e.sparing = false
+		e.mu.Unlock()
+		return
 	}
-	e.mu.Unlock()
+	s, err := audio.Start(life, e.ffmpeg)
 	if err != nil {
+		e.mu.Lock()
+		e.sparing = false
+		e.mu.Unlock()
 		e.logger().Debug("spare ffmpeg failed", redact.Attr(err))
 		return
 	}
-	time.AfterFunc(earlyFor, func() {
+	e.mu.Lock()
+	e.sparing = false
+	if e.lifeLocked().Err() != nil {
+		e.mu.Unlock()
+		s.Close()
+		return
+	}
+	e.spare = s
+	e.spareTimer = time.AfterFunc(earlyFor, func() {
 		e.mu.Lock()
 		unused := e.spare == s
 		if unused {
-			e.spare = nil
+			e.spare, e.spareTimer = nil, nil
 		}
 		e.mu.Unlock()
 		if unused {
 			s.Close()
 		}
 	})
+	e.mu.Unlock()
 }
 
 // ffmpegFor returns an ffmpeg for a song about to play: the spare, if one is
 // waiting and still running, or a new one.
 func (e *Engine) ffmpegFor(ctx context.Context) (*audio.Stream, error) {
 	e.mu.Lock()
-	s := e.spare
-	e.spare = nil
+	s, timer := e.spare, e.spareTimer
+	e.spare, e.spareTimer = nil, nil
 	e.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	if s != nil {
 		select {
 		case <-s.Done():

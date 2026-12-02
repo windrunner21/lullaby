@@ -113,9 +113,9 @@ func TestRadio(t *testing.T) {
 	}
 
 	// An old one is asked for again.
-	e.mu.Lock()
+	e.searchMu.Lock()
 	e.radios[snooze.ID] = search{found: e.radios[snooze.ID].found, at: time.Now().Add(-searchedFor - time.Minute)}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	if _, err := e.Radio(context.Background(), snooze); err != nil {
 		t.Fatal(err)
 	}

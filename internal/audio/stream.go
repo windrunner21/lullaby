@@ -1,10 +1,14 @@
 package audio
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -22,18 +26,28 @@ const (
 // Stream is a song on its way to Discord as 20 ms Opus frames. It fits disgo's
 // voice.OpusFrameProvider.
 type Stream struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	cancel context.CancelFunc
-	frames chan []byte
-	done   chan struct{}
-	played atomic.Int64
-	closed atomic.Bool
-	stderr capped
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	cancel   context.CancelFunc
+	frames   chan []byte
+	done     chan struct{}
+	played   atomic.Int64
+	closed   atomic.Bool
+	promoted atomic.Bool
+	stderr   capped
 
 	mu         sync.Mutex
 	err        error
-	closeAudio func() // closes what Feed was given, once
+	fed        bool          // true once Feed has taken ownership of s.stdin
+	closeAudio func()        // closes what Feed was given, once
+	promote    func()        // raises read-ahead limit on first played frame
+	rec        *Recorder     // records encoded frames to the disk cache, if set
+	sealed     *Recorder     // sealed temp file waiting for natural playback drain
+	recDone    chan struct{} // closed once background seal/abort/commit finishes
+	commitDone chan struct{} // closed once an async cache commit finishes
+	abortDone  chan struct{} // closed once an async Close abort finishes
+	reading    bool          // true once read has taken or finished past rec
+	drained    bool          // true once ProvideOpusFrame observed clean EOF
 }
 
 // Start starts ffmpeg, at the path ffmpeg, for a song whose audio comes later
@@ -48,7 +62,9 @@ func Start(ctx context.Context, ffmpeg string) (*Stream, error) {
 // and live streams come: Fetch can't download those in pieces. It only follows
 // web addresses, so a playlist can't point ffmpeg at files on the machine.
 func Open(ctx context.Context, ffmpeg string, src Source) (*Stream, error) {
-	input := []string{"-protocol_whitelist", "http,https,tls,tcp,crypto"}
+	// 30 s I/O inactivity timeout so a stalled live/encrypted HLS stream can't
+	// hold a voice connection indefinitely.
+	input := []string{"-rw_timeout", "30000000", "-protocol_whitelist", "http,https,tls,tcp,crypto"}
 	var headers strings.Builder
 	for k, vs := range src.Header {
 		for _, v := range vs {
@@ -76,6 +92,7 @@ func start(ctx context.Context, ffmpeg string, input []string) (*Stream, error) 
 	s := &Stream{cancel: cancel, frames: make(chan []byte, buffered), done: make(chan struct{})}
 	s.cmd = exec.CommandContext(ctx, ffmpeg, args...)
 	s.cmd.Stderr = &s.stderr
+	s.cmd.WaitDelay = 2 * time.Second
 	if input[len(input)-1] == "pipe:0" {
 		stdin, err := s.cmd.StdinPipe()
 		if err != nil {
@@ -86,15 +103,38 @@ func start(ctx context.Context, ffmpeg string, input []string) (*Stream, error) 
 	}
 	stdout, err := s.cmd.StdoutPipe()
 	if err != nil {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
 		cancel()
 		return nil, err
 	}
 	if err := s.cmd.Start(); err != nil {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
 		cancel()
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 	go s.read(ctx, stdout)
 	return s, nil
+}
+
+// Record attaches rec so every Opus frame ffmpeg produces is written to the
+// disk cache and committed if the song finishes cleanly. Call it before Feed;
+// if the stream has already closed or started reading frames, rec is aborted.
+func (s *Stream) Record(rec *Recorder) {
+	if rec == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed.Load() || s.reading || s.rec != nil {
+		s.mu.Unlock()
+		rec.Abort()
+		return
+	}
+	s.rec = rec
+	s.mu.Unlock()
 }
 
 // Feed gives ffmpeg the song's audio and closes audio once it's all in, or when
@@ -105,17 +145,39 @@ func (s *Stream) Feed(audio io.ReadCloser) {
 		return
 	}
 	closeAudio := sync.OnceFunc(func() { audio.Close() })
+	var promote func()
+	if a, ok := audio.(interface{ SetAhead(int) }); ok {
+		promote = func() { a.SetAhead(ahead) }
+	}
 	s.mu.Lock()
-	s.closeAudio = closeAudio
+	closed := s.closed.Load()
+	var stdin io.WriteCloser
+	if !closed {
+		s.fed = true
+		s.closeAudio = closeAudio
+		s.promote = promote
+		stdin = s.stdin
+	}
 	s.mu.Unlock()
+	if closed {
+		closeAudio()
+		return
+	}
 	go func() {
 		defer closeAudio()
-		defer s.stdin.Close()
-		buf := make([]byte, chunk)
+		defer stdin.Close()
+		if f, ok := audio.(*fetcher); ok {
+			if _, rerr := f.feedTo(stdin); rerr != nil {
+				s.fail(fmt.Errorf("download: %w", rerr))
+			}
+			return
+		}
+		buf := slabs.Get().(*[chunk]byte)
+		defer slabs.Put(buf)
 		for {
-			n, err := audio.Read(buf)
+			n, err := audio.Read(buf[:])
 			if n > 0 {
-				if _, err := s.stdin.Write(buf[:n]); err != nil {
+				if _, err := stdin.Write(buf[:n]); err != nil {
 					return // ffmpeg stopped, and read says why
 				}
 			}
@@ -133,10 +195,22 @@ func (s *Stream) Feed(audio io.ReadCloser) {
 // read takes ffmpeg's frames as fast as it makes them, up to buffered ahead.
 func (s *Stream) read(ctx context.Context, stdout io.Reader) {
 	defer close(s.done)
-	defer close(s.frames)
 
 	ogg := newOggReader(stdout)
+	defer ogg.close()
 	var readErr error
+	var rec *Recorder
+	recTaken := false
+	takeRec := func() {
+		if recTaken {
+			return
+		}
+		s.mu.Lock()
+		s.reading = true
+		rec, s.rec = s.rec, nil
+		s.mu.Unlock()
+		recTaken = true
+	}
 loop:
 	for {
 		p, err := ogg.next()
@@ -146,12 +220,17 @@ loop:
 			}
 			break
 		}
+		takeRec()
+		if rec != nil {
+			rec.WriteFrame(p)
+		}
 		select {
 		case s.frames <- p:
 		case <-ctx.Done():
 			break loop
 		}
 	}
+	takeRec()
 
 	broken := readErr != nil && ctx.Err() == nil
 	if broken {
@@ -168,6 +247,106 @@ loop:
 	case err != nil:
 		s.fail(fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(s.stderr.String())))
 	}
+	cleanEncode := !broken && ctx.Err() == nil && err == nil && !s.closed.Load() && s.Err() == nil
+	// Close frames and let Done() close before finalizing the cache so gapless
+	// handover, Close()'s frame drain, and Events.Ended never wait on disk I/O.
+	close(s.frames)
+
+	if rec != nil {
+		recDone := make(chan struct{})
+		s.mu.Lock()
+		s.recDone = recDone
+		s.mu.Unlock()
+		go func() {
+			defer close(recDone)
+			if cleanEncode && rec.Seal() {
+				s.mu.Lock()
+				switch {
+				case s.drained:
+					s.mu.Unlock()
+					_ = rec.Commit()
+				case s.closed.Load():
+					s.mu.Unlock()
+					rec.Abort()
+				default:
+					s.sealed = rec
+					s.mu.Unlock()
+				}
+			} else {
+				rec.Abort()
+			}
+		}()
+	}
+}
+
+// readCached streams Opus frames straight from a cached file without ffmpeg.
+// Every valid frame record (2 + maxOpusFrame = 16,386 B) fits inside our 64 KiB
+// bufio.Reader, so Peek avoids per-frame ReadFull calls and packs frames in
+// 32 KiB arenas.
+func (s *Stream) readCached(ctx context.Context, f *os.File, br *bufio.Reader, onCorrupt func()) {
+	defer close(s.done)
+	defer close(s.frames)
+	defer putBufioReader(br)
+	defer f.Close()
+
+	var arena frameArena
+	frames := 0
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		raw, err := br.Peek(2)
+		if err != nil {
+			if ctx.Err() == nil {
+				onCorrupt()
+				s.fail(fmt.Errorf("cache: %w", unexpected(err)))
+			}
+			return
+		}
+		n := int(binary.BigEndian.Uint16(raw[:2]))
+		if n == 0 {
+			_, _ = br.Discard(2)
+			// Explicit end-of-stream sentinel; nothing should follow it.
+			if frames == 0 {
+				if ctx.Err() == nil {
+					onCorrupt()
+					s.fail(errors.New("cache: empty song"))
+				}
+				return
+			}
+			if _, err := br.Peek(1); err != io.EOF {
+				if ctx.Err() == nil {
+					onCorrupt()
+					s.fail(errors.New("cache: trailing data after end"))
+				}
+			}
+			return
+		}
+		if n > maxOpusFrame {
+			if ctx.Err() == nil {
+				onCorrupt()
+				s.fail(fmt.Errorf("cache: invalid frame size %d", n))
+			}
+			return
+		}
+		raw, err = br.Peek(2 + n)
+		if err != nil {
+			if ctx.Err() == nil {
+				onCorrupt()
+				s.fail(fmt.Errorf("cache: %w", unexpected(err)))
+			}
+			return
+		}
+		frame := arena.alloc(n)
+		copy(frame, raw[2:2+n])
+		_, _ = br.Discard(2 + n)
+		frames++
+		select {
+		case s.frames <- frame:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // ProvideOpusFrame returns the next frame. When none is ready yet, it returns
@@ -181,12 +360,47 @@ func (s *Stream) ProvideOpusFrame() ([]byte, error) {
 	select {
 	case f, ok := <-s.frames:
 		if !ok {
+			s.onDrained()
 			return nil, io.EOF
+		}
+		if !s.promoted.Load() && !s.promoted.Swap(true) {
+			s.mu.Lock()
+			promote := s.promote
+			s.promote = nil
+			s.mu.Unlock()
+			if promote != nil {
+				promote()
+			}
 		}
 		s.played.Add(1)
 		return f, nil
 	default:
 		return nil, nil
+	}
+}
+
+// onDrained marks playback as having reached clean EOF and publishes any
+// already-sealed recording in the background without blocking the sender.
+func (s *Stream) onDrained() {
+	s.mu.Lock()
+	if s.drained || s.closed.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.drained = true
+	rec := s.sealed
+	s.sealed = nil
+	var done chan struct{}
+	if rec != nil {
+		done = make(chan struct{})
+		s.commitDone = done
+	}
+	s.mu.Unlock()
+	if rec != nil {
+		go func() {
+			defer close(done)
+			_ = rec.Commit()
+		}()
 	}
 }
 
@@ -209,24 +423,72 @@ func (s *Stream) Err() error {
 	return s.err
 }
 
-// Close stops ffmpeg and the download. The frames still waiting are dropped
-// once ffmpeg has stopped, so a stream kept around after its song doesn't
-// keep them.
+// Close stops ffmpeg and the download without blocking on disk cache I/O.
+// The frames still waiting are dropped once ffmpeg has stopped, so a stream
+// kept around after its song doesn't keep them.
 func (s *Stream) Close() {
 	if s.closed.Swap(true) {
 		return
 	}
-	s.cancel()
-	go func() {
-		<-s.done
-		for range s.frames {
-		}
-	}()
 	s.mu.Lock()
+	var rec *Recorder
+	var abortDone chan struct{}
+	if !s.drained && s.sealed != nil {
+		rec, s.sealed = s.sealed, nil
+		abortDone = make(chan struct{})
+		s.abortDone = abortDone
+	}
+	var unfedStdin io.WriteCloser
+	if s.stdin != nil && !s.fed {
+		unfedStdin = s.stdin
+	}
 	closeAudio := s.closeAudio
 	s.mu.Unlock()
+
+	s.cancel()
+	select {
+	case <-s.done:
+		for range s.frames {
+		}
+	default:
+		go func() {
+			<-s.done
+			for range s.frames {
+			}
+		}()
+	}
+	if rec != nil {
+		go func() {
+			defer close(abortDone)
+			rec.Abort()
+		}()
+	}
+	if unfedStdin != nil {
+		_ = unfedStdin.Close()
+	}
 	if closeAudio != nil {
 		closeAudio()
+	}
+}
+
+// WaitCommit waits for any background disk-cache finalization (seal, commit,
+// or abort triggered after ffmpeg finished or on Close) to complete.
+func (s *Stream) WaitCommit() {
+	<-s.done
+	s.mu.Lock()
+	recDone := s.recDone
+	s.mu.Unlock()
+	if recDone != nil {
+		<-recDone
+	}
+	s.mu.Lock()
+	commitDone, abortDone := s.commitDone, s.abortDone
+	s.mu.Unlock()
+	if commitDone != nil {
+		<-commitDone
+	}
+	if abortDone != nil {
+		<-abortDone
 	}
 }
 

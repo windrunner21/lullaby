@@ -46,6 +46,7 @@ func TestOgg(t *testing.T) {
 	stream.Write(oggPage(longParts[2:]...))
 
 	o := newOggReader(&stream)
+	defer o.close()
 	for i, want := range [][]byte{small, exact, long} {
 		got, err := o.next()
 		if err != nil {
@@ -70,5 +71,58 @@ func TestOggBroken(t *testing.T) {
 		if _, err := newOggReader(bytes.NewReader(data)).next(); err == nil || err == io.EOF {
 			t.Errorf("%s: error = %v, want a real error", name, err)
 		}
+	}
+}
+
+func TestOggReusesPacketSlice(t *testing.T) {
+	var stream bytes.Buffer
+	stream.Write(oggPage(segments([]byte("OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00"))...))
+	stream.Write(oggPage(segments([]byte("OpusTags\x08\x00\x00\x00Lavf61.7"))...))
+	for range 20 {
+		stream.Write(oggPage([]byte{0xfc, 0xff, 0xfe}))
+	}
+	o := newOggReader(&stream)
+	defer o.close()
+	if _, err := o.next(); err != nil {
+		t.Fatal(err)
+	}
+	firstCap := cap(o.packets)
+	backing := &o.packets[:1][0]
+	for range 19 {
+		if _, err := o.next(); err != nil {
+			t.Fatal(err)
+		}
+		if cap(o.packets) != firstCap || &o.packets[:1][0] != backing {
+			t.Fatal("packets slice was reallocated across single-packet pages")
+		}
+		if o.packets[0] != nil {
+			t.Error("popped packet reference was retained")
+		}
+	}
+}
+
+func BenchmarkOgg(b *testing.B) {
+	// 12,000 frames of 320 bytes: a 4-minute song at 128 kbit/s, one frame per page.
+	var stream bytes.Buffer
+	stream.Write(oggPage(segments([]byte("OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00"))...))
+	stream.Write(oggPage(segments([]byte("OpusTags\x08\x00\x00\x00Lavf61.7"))...))
+	frame := oggPage(segments(bytes.Repeat([]byte{0xfc}, 320))...)
+	for range 12000 {
+		stream.Write(frame)
+	}
+	data := stream.Bytes()
+	b.ReportAllocs()
+	for b.Loop() {
+		o := newOggReader(bytes.NewReader(data))
+		for {
+			_, err := o.next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		o.close()
 	}
 }

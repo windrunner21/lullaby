@@ -22,6 +22,10 @@ func TestYouTubeID(t *testing.T) {
 		{"https://www.youtube.com/@SZA", ""},
 		{"https://www.youtube.com/watch?v=short", ""},
 		{"https://www.youtube.com/watch?v=LDY_XyxBu8A%22", ""},
+		{"https://www.youtube.com/watch/extra?v=LDY_XyxBu8A", ""},
+		{"https://www.youtube.com/watch?v=LDY_XyxBu8A#t=10", "LDY_XyxBu8A"},
+		{"https://www.youtube.com:443/watch?v=LDY_XyxBu8A", "LDY_XyxBu8A"},
+		{"https://[::1]/watch?v=LDY_XyxBu8A", ""},
 		{"https://notyoutube.com/watch?v=LDY_XyxBu8A", ""},
 		{"https://soundcloud.com/sza/snooze", ""},
 		{"sza snooze", ""},
@@ -33,4 +37,29 @@ func TestYouTubeID(t *testing.T) {
 			t.Errorf("YouTubeID(%q) = %q, %v; want %q", tt.link, got, ok, tt.want)
 		}
 	}
+	if !IsYouTube("https://M.YouTube.com/playlist?list=PL1") || IsYouTube("youtube.com/watch?v=LDY_XyxBu8A") {
+		t.Error("IsYouTube mismatch")
+	}
+	if !IsSoundCloud("https://on.soundcloud.com/abc") || IsSoundCloud("soundcloud.com/a/b") {
+		t.Error("IsSoundCloud mismatch")
+	}
+}
+
+func BenchmarkYouTubeID(b *testing.B) {
+	b.Run("watch", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := YouTubeID("https://www.youtube.com/watch?v=LDY_XyxBu8A&si=abc"); !ok {
+				b.Fatal("missed")
+			}
+		}
+	})
+	b.Run("query", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := YouTubeID("sza snooze"); ok {
+				b.Fatal("matched")
+			}
+		}
+	})
 }

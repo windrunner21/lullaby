@@ -4,10 +4,10 @@ import (
 	"cmp"
 	"context"
 	"log/slog"
-	"maps"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -60,28 +60,29 @@ type suggestion struct {
 }
 
 // find looks a song up from a link, or searches YouTube Music for the words
-// and takes the first song.
-func (e *Engine) find(ctx context.Context, query string) (songs.Song, error) {
+// and takes the first song. cacheable is false when credentials, cookies, or a
+// private share token were used.
+func (e *Engine) find(ctx context.Context, query string) (songs.Song, bool, error) {
 	if isLink(query) {
-		song, err := e.finder.Find(ctx, query)
+		song, cacheable, err := e.finder.FindTrack(ctx, query)
 		if s, ok := e.recall(query); ok && err == nil {
 			song = withMusicInfo(song, s)
 		}
-		return song, err
+		return song, cacheable, err
 	}
 	// Usually the same words Suggest searched a moment before.
 	found, err := e.search(ctx, query)
 	if err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, false, err
 	}
 	if len(found) == 0 {
-		return songs.Song{}, ErrNotFound
+		return songs.Song{}, false, ErrNotFound
 	}
-	song, err := e.finder.Find(ctx, found[0].Link)
+	song, cacheable, err := e.finder.FindTrack(ctx, found[0].Link)
 	if err != nil {
-		return song, err
+		return song, false, err
 	}
-	return withMusicInfo(song, found[0]), nil
+	return withMusicInfo(song, found[0]), cacheable, nil
 }
 
 // withMusicInfo gives a song the title, artist and cover YouTube Music has
@@ -161,8 +162,8 @@ func (e *Engine) SuggestFor(ctx context.Context, r SuggestRequest) []songs.Song 
 // longest ago, a tenth more than needed so this doesn't happen every time:
 // a radio's 49 songs push out the oldest choices, not all of them.
 func (e *Engine) remember(found []songs.Song) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	now := time.Now()
 	for _, s := range found {
 		e.suggested[s.Link] = suggestion{song: s, at: now}
@@ -176,19 +177,27 @@ func (e *Engine) remember(found []songs.Song) {
 		}
 	}
 	if over := len(e.suggested) - maxSuggested; over > 0 {
-		links := slices.SortedFunc(maps.Keys(e.suggested), func(a, b string) int {
-			return e.suggested[a].at.Compare(e.suggested[b].at)
+		type entry struct {
+			link string
+			at   time.Time
+		}
+		entries := make([]entry, 0, len(e.suggested))
+		for link, s := range e.suggested {
+			entries = append(entries, entry{link, s.at})
+		}
+		slices.SortFunc(entries, func(a, b entry) int {
+			return a.at.Compare(b.at)
 		})
-		for _, link := range links[:min(over+maxSuggested/10, len(links))] {
-			delete(e.suggested, link)
+		for _, item := range entries[:min(over+maxSuggested/10, len(entries))] {
+			delete(e.suggested, item.link)
 		}
 	}
 }
 
 // recall returns the suggestion a picked link came from, if it's recent.
 func (e *Engine) recall(link string) (songs.Song, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	s, ok := e.suggested[link]
 	if !ok || time.Since(s.at) > suggestedFor {
 		return songs.Song{}, false
@@ -197,9 +206,56 @@ func (e *Engine) recall(link string) (songs.Song, bool) {
 }
 
 // searchKey is how searched words are remembered: in lower case, with single
-// spaces.
+// spaces. Fast-paths already-normalized ASCII queries with zero allocations.
 func searchKey(query string) string {
-	return strings.ToLower(strings.Join(strings.Fields(query), " "))
+	if isNormalizedKey(query) {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query))
+	inSpace := true
+	for _, r := range query {
+		if unicode.IsSpace(r) {
+			inSpace = true
+			continue
+		}
+		if inSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		inSpace = false
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		} else if r >= utf8.RuneSelf {
+			r = unicode.ToLower(r)
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isNormalizedKey(s string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	prevSpace := true
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return false
+		}
+		if c == ' ' {
+			if prevSpace || i == len(s)-1 {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' || (c >= 'A' && c <= 'Z') {
+			return false
+		}
+		prevSpace = false
+	}
+	return true
 }
 
 // search finds songs for some words on YouTube Music, or reuses what a search
@@ -209,9 +265,9 @@ func searchKey(query string) string {
 // answer is there for the next keystroke.
 func (e *Engine) search(ctx context.Context, query string) ([]songs.Song, error) {
 	key := searchKey(query)
-	e.mu.Lock()
+	e.searchMu.Lock()
 	if found, ok := e.recallSearchLocked(key); ok {
-		e.mu.Unlock()
+		e.searchMu.Unlock()
 		return found, nil
 	}
 	w, ok := e.searching[key]
@@ -225,16 +281,16 @@ func (e *Engine) search(ctx context.Context, query string) ([]songs.Song, error)
 			if w.err != nil {
 				e.logger().Debug("search failed", slog.String("words", query), redact.Attr(w.err))
 			}
-			e.mu.Lock()
+			e.searchMu.Lock()
 			delete(e.searching, key)
 			if w.err == nil {
 				e.keepSearchLocked(key, w.found)
 			}
-			e.mu.Unlock()
+			e.searchMu.Unlock()
 			close(w.done)
 		}()
 	}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	select {
 	case <-w.done:
 		return w.found, w.err
@@ -247,8 +303,8 @@ func (e *Engine) search(ctx context.Context, query string) ([]songs.Song, error)
 // their last one: whatever they typed since, words, a link or nothing,
 // replaces it. It returns the keystroke's number for settle.
 func (e *Engine) typed(who typist) uint64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	if e.typing == nil {
 		e.typing = make(map[typist]*typing)
 	}
@@ -283,46 +339,52 @@ func (e *Engine) typed(who typist) uint64 {
 // can't replace a newer one's. A song already remembered asks nobody, and
 // the others are bounded by lookAheadLocked.
 func (e *Engine) settle(who typist, keystroke uint64, link string, pause time.Duration) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	t := e.typing[who]
 	if t == nil || t.keystroke != keystroke {
 		return // they've typed on, or aren't tracked
 	}
 	t.timer = time.AfterFunc(pause-time.Since(t.at), func() {
-		e.mu.Lock()
+		defer func() {
+			e.searchMu.Lock()
+			if e.typing[who] == t && t.keystroke == keystroke {
+				t.timer = nil
+			}
+			e.searchMu.Unlock()
+		}()
+		e.searchMu.Lock()
 		current := e.typing[who] == t && t.keystroke == keystroke
-		if current {
-			t.timer = nil
-		}
-		e.mu.Unlock()
-		if !current || e.over() || !e.finder.Fast(link) || e.finder.Knows(link) {
+		e.searchMu.Unlock()
+		if !current || e.over() || !e.finder.Fast(link) || e.hasCached(link) || e.finder.Knows(link) {
 			return
 		}
-		e.mu.Lock()
+		e.searchMu.Lock()
 		ahead := e.lookAheadLocked()
-		e.mu.Unlock()
+		e.searchMu.Unlock()
 		if !ahead {
 			return
 		}
 		e.finder.FindAhead(e.life(), link)
-		e.mu.Lock()
+		e.searchMu.Lock()
 		e.lookingAhead--
-		e.mu.Unlock()
+		e.searchMu.Unlock()
 	})
 }
 
 // lookAheadLocked reports whether an early lookup may ask YouTube, and
 // counts it if so: at most maxLookingAhead at once, maxLookAhead in an hour
 // and maxLookAheadDay in a day. Whoever it says yes to decrements
-// lookingAhead when done. e.mu must be held.
+// lookingAhead when done. e.searchMu must be held.
 func (e *Engine) lookAheadLocked() bool {
+	now := time.Now()
 	recent, lastHour := e.lookedAhead[:0], 0
 	for _, at := range e.lookedAhead {
-		if time.Since(at) < 24*time.Hour {
+		age := now.Sub(at)
+		if age < 24*time.Hour {
 			recent = append(recent, at)
 		}
-		if time.Since(at) < time.Hour {
+		if age < time.Hour {
 			lastHour++
 		}
 	}
@@ -331,7 +393,7 @@ func (e *Engine) lookAheadLocked() bool {
 		return false
 	}
 	e.lookingAhead++
-	e.lookedAhead = append(e.lookedAhead, time.Now())
+	e.lookedAhead = append(e.lookedAhead, now)
 	return true
 }
 
@@ -339,80 +401,157 @@ func (e *Engine) lookAheadLocked() bool {
 // the same words: what "sza s" found, kept to the songs with every word of
 // "sza sno" in their title or artist. It needs minNarrowed songs to count.
 func (e *Engine) narrowed(key string) ([]songs.Song, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	now := time.Now()
+	e.searchMu.Lock()
 	var from string
-	for k, s := range e.searched {
-		// Narrowed choices stand in for a search of the words typed, so
-		// they come from recent searches only, whatever SearchMemory says.
-		if len(k) > len(from) && strings.HasPrefix(key, k) && e.freshLocked(s) && time.Since(s.at) <= searchedFor {
-			from = k
-		}
-	}
-	if from == "" {
-		return nil, false
-	}
-	words := strings.Fields(key)
-	var out []songs.Song
-	for _, s := range e.searched[from].found {
-		about := strings.ToLower(s.Title + " " + s.Artist)
-		matches := true
-		for _, w := range words {
-			if !strings.Contains(about, w) {
-				matches = false
+	var cand []songs.Song
+	if len(key) <= len(e.searched) {
+		// Walk backwards from len(key)-1 so the first hit is the strictly
+		// longest prefix, typically 1 hash lookup instead of an O(N) map scan.
+		for i := len(key) - 1; i >= 1; i-- {
+			if key[i]&0xc0 == 0x80 {
+				continue // skip mid-UTF-8-rune boundaries
+			}
+			if s, ok := e.searched[key[:i]]; ok && e.freshAtLocked(s, now) && now.Sub(s.at) <= searchedFor {
+				from, cand = key[:i], s.found
 				break
 			}
 		}
-		if matches {
+	} else {
+		for k, s := range e.searched {
+			// Narrowed choices stand in for a search of the words typed, so
+			// they come from recent searches only, whatever SearchMemory says.
+			if len(k) > len(from) && strings.HasPrefix(key, k) && e.freshAtLocked(s, now) && now.Sub(s.at) <= searchedFor {
+				from, cand = k, s.found
+			}
+		}
+	}
+	e.searchMu.Unlock()
+	if from == "" {
+		return nil, false
+	}
+
+	out := make([]songs.Song, 0, len(cand))
+	for _, s := range cand {
+		if matchesAllWords(s.Title, s.Artist, key) {
 			out = append(out, s)
 		}
 	}
 	if len(out) < minNarrowed {
 		return out, false
 	}
-	s := e.searched[from]
-	s.used = time.Now() // it's of use, so it's kept
-	e.searched[from] = s
+	e.searchMu.Lock()
+	if s, ok := e.searched[from]; ok {
+		s.used = time.Now() // it's of use, so it's kept
+		e.searched[from] = s
+	}
+	e.searchMu.Unlock()
 	return out, true
+}
+
+// matchesAllWords reports whether every space-separated word in key appears
+// case-insensitively in title or artist (a space-free word cannot span across
+// the title/artist boundary).
+func matchesAllWords(title, artist, key string) bool {
+	for rest := key; rest != ""; {
+		var w string
+		w, rest, _ = strings.Cut(rest, " ")
+		if w == "" {
+			continue
+		}
+		if !containsFold(title, w) && !containsFold(artist, w) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFold(haystack, needle string) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(needle) > len(haystack) {
+		return false
+	}
+	if isASCII(haystack) && isASCII(needle) {
+		c0 := asciiLower(needle[0])
+		limit := len(haystack) - len(needle)
+		for i := 0; i <= limit; i++ {
+			if asciiLower(haystack[i]) != c0 {
+				continue
+			}
+			match := true
+			for j := 1; j < len(needle); j++ {
+				if asciiLower(haystack[i+j]) != asciiLower(needle[j]) {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(haystack), strings.ToLower(needle))
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
 }
 
 // recallSearch returns what a search for key found, if it's recent.
 func (e *Engine) recallSearch(key string) ([]songs.Song, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.searchMu.Lock()
+	defer e.searchMu.Unlock()
 	return e.recallSearchLocked(key)
 }
 
-// recallSearchLocked is recallSearch for whoever holds e.mu.
+// recallSearchLocked is recallSearch for whoever holds e.searchMu.
 func (e *Engine) recallSearchLocked(key string) ([]songs.Song, bool) {
+	now := time.Now()
 	s, ok := e.searched[key]
-	if !ok || !e.freshLocked(s) {
+	if !ok || !e.freshAtLocked(s, now) {
 		return nil, false
 	}
-	s.used = time.Now()
+	s.used = now
 	e.searched[key] = s
 	return s.found, true
 }
 
-// freshLocked reports whether a search is recent enough to reuse: within
-// Config.SearchMemory, or a minute if it found nothing. e.mu must be held.
-func (e *Engine) freshLocked(s search) bool {
+// freshAtLocked reports whether a search is recent enough to reuse at now:
+// within Config.SearchMemory, or a minute if it found nothing. e.searchMu must
+// be held.
+func (e *Engine) freshAtLocked(s search, now time.Time) bool {
 	keep := cmp.Or(e.searchFor, searchedFor)
 	if len(s.found) == 0 {
 		keep = min(keep, emptyFor)
 	}
-	return time.Since(s.at) <= keep
+	return now.Sub(s.at) <= keep
 }
 
 // keepSearchLocked remembers what a search found. When there are too many,
-// old searches are forgotten first, then the one reused longest ago. e.mu
+// old searches are forgotten first, then the one reused longest ago. e.searchMu
 // must be held.
 func (e *Engine) keepSearchLocked(key string, found []songs.Song) {
+	now := time.Now()
 	if _, ok := e.searched[key]; !ok && len(e.searched) >= maxSearched {
 		var least string
 		for k, s := range e.searched {
 			switch {
-			case !e.freshLocked(s):
+			case !e.freshAtLocked(s, now):
 				delete(e.searched, k)
 			case least == "" || s.used.Before(e.searched[least].used):
 				least = k
@@ -422,15 +561,21 @@ func (e *Engine) keepSearchLocked(key string, found []songs.Song) {
 			delete(e.searched, least)
 		}
 	}
-	now := time.Now()
 	e.searched[key] = search{found: found, at: now, used: now}
 }
 
 // isLink reports whether a song was asked for by link rather than by name.
 func isLink(s string) bool {
-	if _, ok := songs.YouTubeID(s); ok {
+	if hasHTTPPrefix(s) {
 		return true
 	}
-	s = strings.ToLower(s)
-	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
+	_, ok := songs.YouTubeID(s)
+	return ok
+}
+
+func hasHTTPPrefix(s string) bool {
+	if len(s) >= 8 && strings.EqualFold(s[:8], "https://") {
+		return true
+	}
+	return len(s) >= 7 && strings.EqualFold(s[:7], "http://")
 }

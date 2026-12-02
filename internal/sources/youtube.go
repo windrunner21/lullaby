@@ -122,21 +122,70 @@ func (y *YouTube) Touch(ctx context.Context) {
 	wg.Wait()
 }
 
+type (
+	iosClient struct {
+		ClientName    string `json:"clientName"`
+		ClientVersion string `json:"clientVersion"`
+		ClientScreen  string `json:"clientScreen"`
+	}
+	iosUser struct {
+		LockedSafetyMode bool `json:"lockedSafetyMode"`
+	}
+	iosThirdParty struct {
+		EmbedURL string `json:"embedUrl"`
+	}
+	iosContext struct {
+		Client     iosClient     `json:"client"`
+		User       iosUser       `json:"user"`
+		ThirdParty iosThirdParty `json:"thirdParty"`
+	}
+	playerReq struct {
+		Context        iosContext `json:"context"`
+		VideoID        string     `json:"videoId"`
+		RacyCheckOk    bool       `json:"racyCheckOk"`
+		ContentCheckOk bool       `json:"contentCheckOk"`
+		Params         string     `json:"params"`
+	}
+	webRemixClient struct {
+		ClientName    string `json:"clientName"`
+		ClientVersion string `json:"clientVersion"`
+	}
+	webRemixContext struct {
+		Client webRemixClient `json:"client"`
+	}
+	musicSearchReq struct {
+		Context webRemixContext `json:"context"`
+		Query   string          `json:"query"`
+		Params  string          `json:"params"`
+	}
+	musicRadioReq struct {
+		Context     webRemixContext `json:"context"`
+		VideoID     string          `json:"videoId"`
+		PlaylistID  string          `json:"playlistId"`
+		IsAudioOnly bool            `json:"isAudioOnly"`
+	}
+)
+
+var (
+	iosPlayerBase = playerReq{
+		Context: iosContext{
+			Client:     iosClient{ClientName: "IOS", ClientVersion: iosVersion, ClientScreen: "EMBED"},
+			ThirdParty: iosThirdParty{EmbedURL: "https://google.com"},
+		},
+		RacyCheckOk:    true,
+		ContentCheckOk: true,
+		Params:         "2AMB",
+	}
+	webRemixBase   = webRemixContext{Client: webRemixClient{ClientName: "WEB_REMIX", ClientVersion: musicVersion}}
+	visitorReqJSON = []byte(`{"context":{"client":{"clientName":"ANDROID","clientVersion":"` + androidVersion + `","androidSdkVersion":30}}}`)
+)
+
 // Lookup finds the song with the given video ID and its audio link.
 func (y *YouTube) Lookup(ctx context.Context, id string) (songs.Song, error) {
 	// Like youtube-source, it says it's a player embedded on another site,
 	// which YouTube lets play more videos.
-	body := map[string]any{
-		"context": map[string]any{
-			"client":     map[string]any{"clientName": "IOS", "clientVersion": iosVersion, "clientScreen": "EMBED"},
-			"user":       map[string]any{"lockedSafetyMode": false},
-			"thirdParty": map[string]any{"embedUrl": "https://google.com"},
-		},
-		"videoId":        id,
-		"racyCheckOk":    true,
-		"contentCheckOk": true,
-		"params":         "2AMB",
-	}
+	body := iosPlayerBase
+	body.VideoID = id
 	var out playerResponse
 	if err := y.do(ctx, y.base, "player", iosAgent, y.visitorID(ctx), body, &out); err != nil {
 		return songs.Song{}, err
@@ -147,11 +196,7 @@ func (y *YouTube) Lookup(ctx context.Context, id string) (songs.Song, error) {
 // Search finds songs on YouTube Music. The results have no audio yet; Lookup
 // gets it for the one that's picked.
 func (y *YouTube) Search(ctx context.Context, query string) ([]songs.Song, error) {
-	body := map[string]any{
-		"context": map[string]any{"client": map[string]any{"clientName": "WEB_REMIX", "clientVersion": musicVersion}},
-		"query":   query,
-		"params":  musicSongs,
-	}
+	body := musicSearchReq{Context: webRemixBase, Query: query, Params: musicSongs}
 	var out musicSearch
 	if err := y.do(ctx, y.musicBase, "search", browserAgent, y.visitorID(ctx), body, &out); err != nil {
 		return nil, err
@@ -163,12 +208,7 @@ func (y *YouTube) Search(ctx context.Context, query string) ([]songs.Song, error
 // the songs its app plays after it, about 50, the song itself first. Like a
 // search's, they have no audio yet.
 func (y *YouTube) Radio(ctx context.Context, id string) ([]songs.Song, error) {
-	body := map[string]any{
-		"context":     map[string]any{"client": map[string]any{"clientName": "WEB_REMIX", "clientVersion": musicVersion}},
-		"videoId":     id,
-		"playlistId":  "RDAMVM" + id,
-		"isAudioOnly": true,
-	}
+	body := musicRadioReq{Context: webRemixBase, VideoID: id, PlaylistID: "RDAMVM" + id, IsAudioOnly: true}
 	var out musicRadio
 	if err := y.do(ctx, y.musicBase, "next", browserAgent, y.visitorID(ctx), body, &out); err != nil {
 		return nil, err
@@ -201,15 +241,12 @@ func (y *YouTube) visitorID(ctx context.Context) string {
 // a failure is only logged, and waits 10 minutes like a success, so a broken
 // endpoint doesn't slow every song.
 func (y *YouTube) renewVisitor(ctx context.Context) string {
-	body := map[string]any{"context": map[string]any{"client": map[string]any{
-		"clientName": "ANDROID", "clientVersion": androidVersion, "androidSdkVersion": 30,
-	}}}
 	var out struct {
 		ResponseContext struct {
 			VisitorData string `json:"visitorData"`
 		} `json:"responseContext"`
 	}
-	err := y.do(ctx, y.base, "visitor_id", androidAgent, "", body, &out)
+	err := y.doRaw(ctx, y.base, "visitor_id", androidAgent, "", visitorReqJSON, &out)
 
 	y.mu.Lock()
 	defer y.mu.Unlock()
@@ -229,6 +266,10 @@ func (y *YouTube) do(ctx context.Context, base, endpoint, agent, visitor string,
 	if err != nil {
 		return err
 	}
+	return y.doRaw(ctx, base, endpoint, agent, visitor, data, out)
+}
+
+func (y *YouTube) doRaw(ctx context.Context, base, endpoint, agent, visitor string, data []byte, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+endpoint+"?prettyPrint=false", bytes.NewReader(data))
@@ -469,24 +510,41 @@ type musicItem struct {
 
 func (m musicItem) song() (songs.Song, bool) {
 	id := m.PlaylistItemData.VideoID
-	if _, ok := songs.YouTubeID(songs.WatchLink(id)); !ok || len(m.FlexColumns) < 2 {
+	if !isVideoID(id) || len(m.FlexColumns) < 2 {
 		return songs.Song{}, false
 	}
 	// The second column reads like "SZA • SOS • 3:22": artists, album, length.
-	details := strings.Split(m.column(1), " • ")
+	col1 := m.column(1)
+	artist, _, _ := strings.Cut(col1, " • ")
+	lastLen := col1
+	if i := strings.LastIndex(col1, " • "); i >= 0 {
+		lastLen = col1[i+len(" • "):]
+	}
 	return songs.Song{
 		ID:        id,
 		Link:      songs.WatchLink(id),
 		Title:     m.column(0),
-		Artist:    details[0],
-		Length:    parseLength(details[len(details)-1]),
+		Artist:    artist,
+		Length:    parseLength(lastLen),
 		Thumbnail: largest(m.Thumbnail.Renderer.Thumbnail.Thumbnails),
 	}, true
 }
 
 func (m musicItem) column(i int) string {
+	rs := m.FlexColumns[i].Column.Text.Runs
+	switch len(rs) {
+	case 0:
+		return ""
+	case 1:
+		return rs[0].Text
+	}
+	n := 0
+	for _, r := range rs {
+		n += len(r.Text)
+	}
 	var b strings.Builder
-	for _, r := range m.FlexColumns[i].Column.Text.Runs {
+	b.Grow(n)
+	for _, r := range rs {
 		b.WriteString(r.Text)
 	}
 	return b.String()
@@ -525,13 +583,11 @@ func (r musicRadio) songs() []songs.Song {
 	}
 	songs := make([]songs.Song, 0, n) // radios are kept for a while: no room to spare
 	for _, tab := range r.Contents.Watch.Tabbed.Watch.Tabs {
-		for _, item := range tab.TabRenderer.Content.Queue.Content.Panel.Contents {
-			v := item.Song
+		for i := range tab.TabRenderer.Content.Queue.Content.Panel.Contents {
+			item := &tab.TabRenderer.Content.Queue.Content.Panel.Contents[i]
+			v := &item.Song
 			if item.Wrapped != nil {
-				v = item.Wrapped.Primary.Song
-			}
-			if v == nil {
-				continue
+				v = &item.Wrapped.Primary.Song
 			}
 			if song, ok := v.song(); ok {
 				songs = append(songs, song)
@@ -544,10 +600,10 @@ func (r musicRadio) songs() []songs.Song {
 // radioItem is one song in a radio. A song that has a music video too comes
 // wrapped, as ytmusicapi reads it, with the version that plays first.
 type radioItem struct {
-	Song    *radioSong `json:"playlistPanelVideoRenderer"`
+	Song    radioSong `json:"playlistPanelVideoRenderer"`
 	Wrapped *struct {
 		Primary struct {
-			Song *radioSong `json:"playlistPanelVideoRenderer"`
+			Song radioSong `json:"playlistPanelVideoRenderer"`
 		} `json:"primaryRenderer"`
 	} `json:"playlistPanelVideoWrapperRenderer"`
 }
@@ -568,7 +624,7 @@ type radioSong struct {
 }
 
 func (s radioSong) song() (songs.Song, bool) {
-	if _, ok := songs.YouTubeID(songs.WatchLink(s.VideoID)); !ok || len(s.Unplayable.Runs) > 0 {
+	if !isVideoID(s.VideoID) || len(s.Unplayable.Runs) > 0 {
 		return songs.Song{}, false
 	}
 	return songs.Song{
@@ -581,6 +637,19 @@ func (s radioSong) song() (songs.Song, bool) {
 	}, true
 }
 
+func isVideoID(id string) bool {
+	if len(id) != 11 {
+		return false
+	}
+	for i := range len(id) {
+		b := id[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // runs is how YouTube Music writes text: in pieces, some of them links.
 type runs struct {
 	Runs []struct {
@@ -589,7 +658,18 @@ type runs struct {
 }
 
 func (r runs) String() string {
+	switch len(r.Runs) {
+	case 0:
+		return ""
+	case 1:
+		return r.Runs[0].Text
+	}
+	n := 0
+	for _, run := range r.Runs {
+		n += len(run.Text)
+	}
 	var b strings.Builder
+	b.Grow(n)
 	for _, run := range r.Runs {
 		b.WriteString(run.Text)
 	}
@@ -598,17 +678,31 @@ func (r runs) String() string {
 
 // parseLength reads a length like "3:22" or "1:02:03", or returns 0.
 func parseLength(s string) time.Duration {
-	var total time.Duration
-	parts := strings.Split(s, ":")
-	if len(parts) < 2 || len(parts) > 3 {
+	if len(s) == 0 {
 		return 0
 	}
-	for _, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
+	var total, part int64
+	parts, digits := 1, 0
+	for i := range len(s) {
+		b := s[i]
+		if b == ':' {
+			if digits == 0 || parts == 3 {
+				return 0
+			}
+			total = total*60 + part
+			part, digits = 0, 0
+			parts++
+			continue
+		}
+		if b < '0' || b > '9' {
 			return 0
 		}
-		total = total*60 + time.Duration(n)
+		part = part*10 + int64(b-'0')
+		digits++
 	}
-	return total * time.Second
+	if digits == 0 || parts < 2 {
+		return 0
+	}
+	total = total*60 + part
+	return time.Duration(total) * time.Second
 }

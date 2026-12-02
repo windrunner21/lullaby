@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -14,13 +13,55 @@ import (
 const maxPage = 4 << 20
 
 // host is a link's host in lower case, without "www.", or empty if it isn't
-// a link.
+// a link. Fast-paths lowercase ASCII URLs with zero allocations.
 func host(link string) string {
-	u, err := url.Parse(strings.TrimSpace(link))
-	if err != nil {
+	link = strings.TrimSpace(link)
+	i := strings.Index(link, "://")
+	if i < 1 {
 		return ""
 	}
-	return strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	for j := range i {
+		b := link[j]
+		letter := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if j == 0 && !letter {
+			return ""
+		}
+		if !letter && !(b >= '0' && b <= '9') && b != '+' && b != '-' && b != '.' {
+			return ""
+		}
+	}
+	rest := link[i+3:]
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	for j := range len(rest) {
+		if rest[j] <= ' ' || rest[j] == 0x7f {
+			return ""
+		}
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	if strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end <= 0 {
+			return ""
+		}
+		rest = rest[1:end]
+	} else if col := strings.IndexByte(rest, ':'); col >= 0 {
+		rest = rest[:col]
+	}
+	hasUpper := false
+	for j := range len(rest) {
+		if rest[j] >= 'A' && rest[j] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if hasUpper {
+		rest = strings.ToLower(rest)
+	}
+	return strings.TrimPrefix(rest, "www.")
 }
 
 // followShort turns a short share link into the link it stands for, by

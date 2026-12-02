@@ -2,7 +2,6 @@ package sources
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windrunner21/lullaby/internal/redact"
 	"github.com/windrunner21/lullaby/songs"
 )
 
@@ -35,8 +35,17 @@ type SoundCloud struct {
 	site string
 	api  string
 
-	mu  sync.Mutex
-	key string
+	mu       sync.Mutex
+	key      string
+	fetching *keyFetch
+}
+
+// keyFetch is a key lookup on its way, which concurrent callers share.
+type keyFetch struct {
+	done       chan struct{}
+	key        string
+	err        error
+	callerDone bool // the first caller's ctx ended, not SoundCloud's timeout
 }
 
 // NewSoundCloud returns a client for the website at site and the API at api,
@@ -47,35 +56,47 @@ func NewSoundCloud(client *http.Client, site, api string) *SoundCloud {
 
 // Warm finds the API's key ahead of the first song. It takes about a second.
 func (s *SoundCloud) Warm(ctx context.Context) error {
-	_, err := s.clientID(ctx, false)
+	_, err := s.clientID(ctx, "")
 	return err
 }
 
 // Lookup finds the song at a SoundCloud link and its audio.
 func (s *SoundCloud) Lookup(ctx context.Context, link string) (songs.Song, error) {
-	link, err := s.unshorten(ctx, link)
+	song, _, err := s.lookupPrivate(ctx, link)
+	return song, err
+}
+
+func (s *SoundCloud) lookupPrivate(ctx context.Context, link string) (songs.Song, bool, error) {
+	expanded, err := s.unshorten(ctx, link)
 	if err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, isPrivateSoundCloudLink(link), err
 	}
+	link = expanded
+	linkPrivate := isPrivateSoundCloudLink(link)
 	var t track
 	if err := s.get(ctx, s.api+"/resolve", url.Values{"url": {link}}, &t); err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, linkPrivate, err
 	}
+	linkPrivate = linkPrivate || strings.EqualFold(t.Sharing, "private") || t.SecretToken != ""
 	if t.Kind != "track" {
-		return songs.Song{}, fmt.Errorf("soundcloud %s: %w", link, songs.ErrPlaylist)
+		return songs.Song{}, linkPrivate, fmt.Errorf("soundcloud %s: %w", link, songs.ErrPlaylist)
 	}
 	if t.Policy == "BLOCK" {
-		return songs.Song{}, fmt.Errorf("soundcloud %s: %w: blocked here", link, songs.ErrUnplayable)
+		return songs.Song{}, linkPrivate, fmt.Errorf("soundcloud %s: %w: blocked here", link, songs.ErrUnplayable)
 	}
 	tc, ok := t.bestAudio()
 	if !ok {
-		return songs.Song{}, fmt.Errorf("soundcloud %s: %w: only a preview", link, songs.ErrUnplayable)
+		return songs.Song{}, linkPrivate, fmt.Errorf("soundcloud %s: %w: only a preview", link, songs.ErrUnplayable)
 	}
+	linkPrivate = linkPrivate || hasSecretToken(tc.URL)
 	var stream struct {
 		URL string `json:"url"`
 	}
 	if err := s.get(ctx, tc.URL, url.Values{"track_authorization": {t.Authorization}}, &stream); err != nil {
-		return songs.Song{}, err
+		return songs.Song{}, linkPrivate, err
+	}
+	if stream.URL == "" {
+		return songs.Song{}, linkPrivate, fmt.Errorf("soundcloud %s: %w", link, songs.ErrNoAudio)
 	}
 
 	artist := t.User.Username
@@ -105,7 +126,27 @@ func (s *SoundCloud) Lookup(ctx context.Context, link string) (songs.Song, error
 			Playlist: tc.Format.Protocol == "hls",
 			Expires:  expires,
 		},
-	}, nil
+	}, linkPrivate, nil
+}
+
+func hasSecretToken(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Query().Has("secret_token")
+}
+
+func isPrivateSoundCloudLink(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	if u.User != nil || u.Query().Has("secret_token") {
+		return true
+	}
+	pathOnly := raw
+	if i := strings.IndexByte(pathOnly, '?'); i >= 0 {
+		pathOnly = pathOnly[:i]
+	}
+	return redact.Link(pathOnly) != pathOnly
 }
 
 // track is the part of SoundCloud's answer about a song that's used.
@@ -116,6 +157,8 @@ type track struct {
 	Duration      int64  `json:"duration"` // in milliseconds
 	Artwork       string `json:"artwork_url"`
 	Policy        string `json:"policy"`
+	Sharing       string `json:"sharing"`
+	SecretToken   string `json:"secret_token"`
 	Authorization string `json:"track_authorization"`
 	User          struct {
 		Username string `json:"username"`
@@ -181,17 +224,26 @@ func (s *SoundCloud) unshorten(ctx context.Context, link string) (string, error)
 // get asks the API for target with the key, and decodes the answer into out.
 // A refusal gets a fresh key once, since SoundCloud changes it now and then.
 func (s *SoundCloud) get(ctx context.Context, target string, query url.Values, out any) error {
-	for fresh := false; ; fresh = true {
-		key, err := s.clientID(ctx, fresh)
+	base, err := url.Parse(target)
+	if err != nil {
+		return err
+	}
+	var rejected string
+	for attempt := 0; ; attempt++ {
+		key, err := s.clientID(ctx, rejected)
 		if err != nil {
 			return err
 		}
-		q := url.Values{"client_id": {key}}
+		u := *base
+		q := u.Query()
+		q.Set("client_id", key)
 		for k, v := range query {
 			q[k] = v
 		}
-		status, err := s.getJSON(ctx, target+"?"+q.Encode(), out)
-		if (status == http.StatusUnauthorized || status == http.StatusForbidden) && !fresh {
+		u.RawQuery = q.Encode()
+		status, err := s.getJSON(ctx, u.String(), out)
+		if (status == http.StatusUnauthorized || status == http.StatusForbidden) && attempt == 0 {
+			rejected = key
 			continue
 		}
 		if status == http.StatusNotFound {
@@ -217,7 +269,7 @@ func (s *SoundCloud) getJSON(ctx context.Context, target string, out any) (int, 
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("soundcloud: %s", resp.Status)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(out); err != nil {
+	if err := decode(resp.Body, out); err != nil {
 		return resp.StatusCode, fmt.Errorf("soundcloud: decode: %w", err)
 	}
 	return resp.StatusCode, nil
@@ -231,33 +283,80 @@ var (
 )
 
 // clientID returns the key SoundCloud's API wants, finding it in the
-// website's scripts the first time, and again when fresh is set.
-func (s *SoundCloud) clientID(ctx context.Context, fresh bool) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.key != "" && !fresh {
-		return s.key, nil
+// website's scripts the first time, and again when rejected matches the key
+// currently kept. Concurrent callers share one lookup and stop waiting if
+// their ctx ends.
+func (s *SoundCloud) clientID(ctx context.Context, rejected string) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		s.mu.Lock()
+		if s.key != "" && s.key != rejected {
+			key := s.key
+			s.mu.Unlock()
+			return key, nil
+		}
+		if rejected != "" && s.key == rejected {
+			s.key = ""
+		}
+		w := s.fetching
+		if w == nil {
+			w = &keyFetch{done: make(chan struct{})}
+			s.fetching = w
+			go func() {
+				key, err := s.findKey(ctx)
+				s.mu.Lock()
+				if err == nil {
+					s.key = key
+				}
+				s.fetching = nil
+				s.mu.Unlock()
+				w.key, w.err, w.callerDone = key, err, ctx.Err() != nil
+				close(w.done)
+			}()
+		}
+		s.mu.Unlock()
+		select {
+		case <-w.done:
+			if w.err != nil && w.callerDone && ctx.Err() == nil {
+				continue
+			}
+			return w.key, w.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
-	page, err := s.fetch(ctx, s.site+"/")
+}
+
+func (s *SoundCloud) findKey(ctx context.Context) (string, error) {
+	// Bound the entire key discovery (homepage + all candidate scripts) by one
+	// elapsed timeout and total byte budget so a site change can't stall callers.
+	ctx, cancel := context.WithTimeout(ctx, 3*timeout)
+	defer cancel()
+	remaining := int64(maxScript)
+	page, err := s.fetch(ctx, s.site+"/", &remaining)
 	if err != nil {
 		return "", err
 	}
 	scripts := scriptTag.FindAllSubmatch(page, -1)
 	// The key is in one of the last scripts, so they're searched from the end.
-	for i := len(scripts) - 1; i >= 0; i-- {
-		js, err := s.fetch(ctx, string(scripts[i][1]))
+	for i := len(scripts) - 1; i >= 0 && remaining > 0; i-- {
+		js, err := s.fetch(ctx, string(scripts[i][1]), &remaining)
 		if err != nil {
 			return "", err
 		}
 		if m := clientIDIn.FindSubmatch(js); m != nil {
-			s.key = string(m[1])
-			return s.key, nil
+			return string(m[1]), nil
 		}
 	}
 	return "", errors.New("soundcloud: no API key in the website's scripts")
 }
 
-func (s *SoundCloud) fetch(ctx context.Context, target string) ([]byte, error) {
+func (s *SoundCloud) fetch(ctx context.Context, target string, remaining *int64) ([]byte, error) {
+	if *remaining <= 0 {
+		return nil, errors.New("soundcloud: key discovery exceeded byte budget")
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -273,5 +372,7 @@ func (s *SoundCloud) fetch(ctx context.Context, target string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("soundcloud %s: %s", target, resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxScript))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, *remaining))
+	*remaining -= int64(len(body))
+	return body, err
 }

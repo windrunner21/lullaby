@@ -24,16 +24,40 @@ import (
 // the real ones.
 type quietConn struct {
 	voice.Conn
-	remove func()
-	mu     sync.Mutex
-	closed bool
+	remove  func()
+	mu      sync.Mutex
+	channel snowflake.ID
+	closed  bool
 }
 
-func (c *quietConn) Open(context.Context, snowflake.ID, bool, bool) error { return nil }
-func (c *quietConn) SetOpusFrameProvider(voice.OpusFrameProvider)         {}
+func (c *quietConn) Open(_ context.Context, channelID snowflake.ID, _, _ bool) error {
+	c.mu.Lock()
+	c.channel = channelID
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *quietConn) ChannelID() *snowflake.ID {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.channel == 0 {
+		return nil
+	}
+	id := c.channel
+	return &id
+}
+
+func (c *quietConn) clearChannel() {
+	c.mu.Lock()
+	c.channel = 0
+	c.mu.Unlock()
+}
+
+func (c *quietConn) SetOpusFrameProvider(voice.OpusFrameProvider) {}
 
 func (c *quietConn) Close(context.Context) {
 	c.mu.Lock()
+	c.channel = 0
 	c.closed = true
 	c.mu.Unlock()
 	c.remove()
@@ -57,6 +81,7 @@ func quietManager() voice.Manager {
 type app struct {
 	started func(*Track)
 	ended   func(*Track, End)
+	left    func(*Track)
 }
 
 func (a app) Started(_ snowflake.ID, t *Track) {
@@ -71,7 +96,12 @@ func (a app) Ended(_ snowflake.ID, t *Track, end End) {
 	}
 }
 
-func (app) Left(snowflake.ID, *Track) {}
+func (a app) Left(_ snowflake.ID, playing *Track) {
+	if a.left != nil {
+		a.left(playing)
+	}
+}
+
 func (app) QueueChanged(snowflake.ID) {}
 
 // fakeTransport answers every request with fn.

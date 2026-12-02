@@ -49,12 +49,12 @@ func (e *Engine) Radio(ctx context.Context, song songs.Song) ([]songs.Song, erro
 // already on its way is waited for. It goes on if ctx ends, for whoever asks
 // next.
 func (e *Engine) radio(ctx context.Context, id string) ([]songs.Song, error) {
-	e.mu.Lock()
+	e.searchMu.Lock()
 	if e.radios == nil {
 		e.radios, e.radioing = make(map[string]search), make(map[string]*searching)
 	}
 	if r, ok := e.radios[id]; ok && time.Since(r.at) <= cmp.Or(e.searchFor, searchedFor) {
-		e.mu.Unlock()
+		e.searchMu.Unlock()
 		return r.found, nil
 	}
 	w, ok := e.radioing[id]
@@ -70,16 +70,16 @@ func (e *Engine) radio(ctx context.Context, id string) ([]songs.Song, error) {
 			}
 			// The song itself comes first.
 			w.found, w.err = slices.DeleteFunc(found, func(s songs.Song) bool { return s.ID == id }), err
-			e.mu.Lock()
+			e.searchMu.Lock()
 			delete(e.radioing, id)
 			if err == nil && len(w.found) > 0 {
 				e.keepRadioLocked(id, w.found)
 			}
-			e.mu.Unlock()
+			e.searchMu.Unlock()
 			close(w.done)
 		}()
 	}
-	e.mu.Unlock()
+	e.searchMu.Unlock()
 	select {
 	case <-w.done:
 		return w.found, w.err
@@ -88,17 +88,25 @@ func (e *Engine) radio(ctx context.Context, id string) ([]songs.Song, error) {
 	}
 }
 
-// keepRadioLocked remembers a video's radio. When there are too many, the
-// oldest is forgotten. e.mu must be held.
+// keepRadioLocked remembers a video's radio. When there are too many, expired
+// radios are swept first and then the oldest is forgotten. e.searchMu must be
+// held.
 func (e *Engine) keepRadioLocked(id string, found []songs.Song) {
 	if _, ok := e.radios[id]; !ok && len(e.radios) >= maxRadios {
+		keep := cmp.Or(e.searchFor, searchedFor)
+		now := time.Now()
 		var oldest string
 		for k, r := range e.radios {
-			if oldest == "" || r.at.Before(e.radios[oldest].at) {
+			switch {
+			case now.Sub(r.at) > keep:
+				delete(e.radios, k)
+			case oldest == "" || r.at.Before(e.radios[oldest].at):
 				oldest = k
 			}
 		}
-		delete(e.radios, oldest)
+		if len(e.radios) >= maxRadios {
+			delete(e.radios, oldest)
+		}
 	}
 	e.radios[id] = search{found: found, at: time.Now()}
 }

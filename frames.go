@@ -3,6 +3,7 @@ package lullaby
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // opus is a song as Opus frames, like an *audio.Stream.
@@ -21,24 +22,42 @@ type opus interface {
 // last frame of the one before, so there's no gap between them. While the
 // connection's encryption is being set up, it hands out nothing, which
 // Discord hears as silence.
+type opusSlot struct{ song opus }
+
 type frames struct {
 	hold func() bool
 	// moved is called the moment a song runs out, with the one that took
 	// over or nil. It runs in disgo's audio sender, so it must be quick.
 	moved func(from, to opus)
+	// closed is called once when disgo closes the provider, if set.
+	closed func()
+
+	hasStarted atomic.Bool              // true while started hasn't fired yet
+	paused     atomic.Bool              // mirrored for lock-free ProvideOpusFrame
+	cur        atomic.Pointer[opusSlot] // mirrored from song for lock-free ProvideOpusFrame
 
 	mu      sync.Mutex
 	song    opus   // nil while quiet
 	next    opus   // takes over when song runs out
 	started func() // called with song's first frame, then cleared
-	paused  bool
+}
+
+func (f *frames) setSongLocked(song opus) {
+	f.song = song
+	if song == nil {
+		f.cur.Store(nil)
+	} else {
+		f.cur.Store(&opusSlot{song: song})
+	}
 }
 
 // play switches to song now. started is called once its first frame goes out.
 func (f *frames) play(song opus, started func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.song, f.started = song, started
+	f.started = started
+	f.hasStarted.Store(started != nil)
+	f.setSongLocked(song)
 }
 
 // queue has next take over once the playing song runs out.
@@ -74,30 +93,28 @@ func (f *frames) unqueue(song opus) bool {
 
 // pause holds the song where it is, or lets it go on.
 func (f *frames) pause(paused bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.paused = paused
+	f.paused.Store(paused)
 }
 
 func (f *frames) ProvideOpusFrame() ([]byte, error) {
-	if f.hold() {
+	if f.hold() || f.paused.Load() {
 		return nil, nil
 	}
-	f.mu.Lock()
-	song, paused := f.song, f.paused
-	f.mu.Unlock()
-	if song == nil || paused {
+	slot := f.cur.Load()
+	if slot == nil {
 		return nil, nil
 	}
+	song := slot.song
 	frame, err := song.ProvideOpusFrame()
 	if err == io.EOF {
 		return f.runOut(song)
 	}
-	if frame != nil {
+	if frame != nil && f.hasStarted.Load() {
 		var started func()
 		f.mu.Lock()
-		if f.song == song {
+		if f.song == song && f.started != nil {
 			started, f.started = f.started, nil
+			f.hasStarted.Store(false)
 		}
 		f.mu.Unlock()
 		if started != nil {
@@ -116,7 +133,9 @@ func (f *frames) runOut(song opus) ([]byte, error) {
 		return nil, nil // play switched songs meanwhile
 	}
 	next := f.next
-	f.song, f.next, f.started = next, nil, nil
+	f.next, f.started = nil, nil
+	f.hasStarted.Store(false)
+	f.setSongLocked(next)
 	f.mu.Unlock()
 
 	// Right away, in the same 20 ms, so the queue, pause and skips agree with
@@ -135,18 +154,25 @@ func (f *frames) runOut(song opus) ([]byte, error) {
 
 // current is the song playing, or nil.
 func (f *frames) current() opus {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.song
+	if slot := f.cur.Load(); slot != nil {
+		return slot.song
+	}
+	return nil
 }
 
 // Close stops the songs it holds.
 func (f *frames) Close() {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, s := range []opus{f.song, f.next} {
+	songs := [2]opus{f.song, f.next}
+	closed := f.closed
+	f.closed = nil
+	f.mu.Unlock()
+	for _, s := range songs {
 		if s != nil {
 			s.Close()
 		}
+	}
+	if closed != nil {
+		closed()
 	}
 }

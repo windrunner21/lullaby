@@ -23,6 +23,10 @@ import (
 // when YouTube was slow.
 var lookupFor = 30 * time.Second
 
+// maxYTDLP bounds how many anonymous yt-dlp subprocesses (Python + Bun) may run
+// at once so a fast-path outage across many guilds can't exhaust RAM.
+const maxYTDLP = 3
+
 // YTDLP runs yt-dlp, which knows YouTube and over a thousand other sites.
 // It's the backup: about 5 s on the Pi, where the fast path takes 0.2 s.
 type YTDLP struct {
@@ -30,6 +34,7 @@ type YTDLP struct {
 	bun      string
 	cacheDir string
 	cookies  string        // a spare YouTube account's cookies.txt, or empty
+	sem      chan struct{} // bounds concurrent anonymous lookups
 	turn     chan struct{} // lets one signed-in lookup run at a time
 	run      func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
@@ -39,7 +44,7 @@ type YTDLP struct {
 // uses Deno if that's installed. cacheDir is where yt-dlp keeps what it
 // learned about YouTube's JavaScript, or empty for yt-dlp's own cache.
 func NewYTDLP(path, bun, cacheDir string) *YTDLP {
-	return &YTDLP{path: path, bun: bun, cacheDir: cacheDir, run: run}
+	return &YTDLP{path: path, bun: bun, cacheDir: cacheDir, sem: make(chan struct{}, maxYTDLP), run: run}
 }
 
 // SignedIn returns a yt-dlp like y that signs in to YouTube with the cookies
@@ -49,6 +54,7 @@ func NewYTDLP(path, bun, cacheDir string) *YTDLP {
 func (y *YTDLP) SignedIn(cookies string) *YTDLP {
 	signedIn := *y
 	signedIn.cookies = cookies
+	signedIn.sem = nil
 	signedIn.turn = make(chan struct{}, 1)
 	return &signedIn
 }
@@ -64,6 +70,14 @@ func (y *YTDLP) Lookup(ctx context.Context, link string) (songs.Song, error) {
 	args := []string{"--ignore-config", "--dump-single-json", "--no-playlist", "--flat-playlist", "--quiet", "--format", "bestaudio/best"}
 	if y.cookies == "" {
 		args = append(args, "--no-warnings")
+		if y.sem != nil {
+			select {
+			case y.sem <- struct{}{}:
+				defer func() { <-y.sem }()
+			case <-ctx.Done():
+				return songs.Song{}, ctx.Err()
+			}
+		}
 	} else {
 		// yt-dlp warns when the cookies stop working, so warnings stay on.
 		args = append(args, "--cookies", y.cookies)
@@ -110,6 +124,9 @@ func (y *YTDLP) Lookup(ctx context.Context, link string) (songs.Song, error) {
 	playlist := v.Protocol == "m3u8" || v.Protocol == "m3u8_native"
 	if v.Protocol != "https" && v.Protocol != "http" && !playlist {
 		return songs.Song{}, fmt.Errorf("yt-dlp: can't play %q streams yet", v.Protocol)
+	}
+	if v.URL == "" {
+		return songs.Song{}, fmt.Errorf("yt-dlp %s: %w", link, songs.ErrNoAudio)
 	}
 
 	song := songs.Song{
@@ -237,13 +254,21 @@ const (
 	cookiesGone = "cookies are no longer valid"
 )
 
+var cookiesGoneBytes = []byte(cookiesGone)
+
 func (e *stderrTail) Write(p []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	// The warning can be split between two writes.
-	edge := e.tail[max(0, len(e.tail)-len(cookiesGone)):]
-	if bytes.Contains(append(slices.Clip(edge), p...), []byte(cookiesGone)) {
-		e.staleCookies = true
+	if !e.staleCookies {
+		// The warning can be split between two writes.
+		edge := e.tail[max(0, len(e.tail)-len(cookiesGoneBytes)):]
+		if len(edge) == 0 {
+			if bytes.Contains(p, cookiesGoneBytes) {
+				e.staleCookies = true
+			}
+		} else if bytes.Contains(append(slices.Clip(edge), p...), cookiesGoneBytes) {
+			e.staleCookies = true
+		}
 	}
 	e.tail = append(e.tail, p...)
 	if len(e.tail) > tailSize {

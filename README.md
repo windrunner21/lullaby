@@ -11,15 +11,16 @@ music, err := lullaby.New(lullaby.Config{Voice: client.VoiceManager, DAVE: dave}
 track, place, err := music.Play(ctx, lullaby.Request{GuildID: guildID, ChannelID: voiceChannelID, Query: "snooze sza"})
 ```
 
-lullaby runs in Rem's Little Helper, a Discord bot, on a Raspberry Pi 5, and was split out of it to be used on its own. It's young: until v1, the API may still change between minor versions.
+lullaby runs in Rem's Little Helper, a Discord bot, on a Raspberry Pi 5, and was split out of it to be used on its own. It's young: until v1, the API may still change between minor versions; see [CHANGELOG.md](CHANGELOG.md) for releases.
 
 ## Features
 
 - **Songs from a name or a link.** A name is searched on YouTube Music. Links can be from YouTube, SoundCloud, Spotify, Apple Music, Deezer or Yandex Music. The last four don't give bots their songs, so lullaby reads the song's name, artists and length there, and plays the same song from YouTube Music, with the original's cover.
 - **Suggestions while someone types:** from memory, from an earlier search narrowed down to the words typed since, or from YouTube Music. Searches can be remembered for as long as you like, so a song typed again is suggested at once. Once they stop typing, the engine tries to look the first song up, within a budget, so picking it or pressing Enter can play it at once. Picking one plays it with YouTube Music's title, artist and cover.
-- **A queue in every server, without gaps.** The next song is ready, with its ffmpeg running, before the one playing ends, and takes over in the same 20 ms. A song can go to the front of the queue. Pause, skip and stop act at once.
+- **A queue in every server, without gaps.** The next song is ready, with its ffmpeg running, before the one playing ends, and takes over in the same 20 ms. A song can go to the front of the queue. Pause, skip and stop act at once. Signed audio links that expire mid-song refresh and resume seamlessly so multi-hour mixes keep playing.
 - **Songs like this one.** `Radio` gives YouTube Music's radio for a song, about 50 songs its app plays after it, for a bot that keeps the music going when the queue runs out. A pick queued with `Request.Autoplay` waits behind the songs people ask for, and plays without a gap like any other.
 - **Ready before Enter.** While someone is still typing, lullaby can join their voice channel, warm up the connection to YouTube, start an ffmpeg and look up a pasted link.
+- **Optional disk cache.** Point `Config.SongCache` at a dedicated folder to keep played songs' Opus frames on disk up to `Config.SongCacheSize`, dropping the least recently played first. Repeat plays of cached songs skip YouTube audio lookups and ffmpeg (catalog links like Spotify still match through the catalog after a restart).
 - **A backup.** With [yt-dlp](https://github.com/yt-dlp/yt-dlp), links from other sites play too, and yt-dlp takes over when YouTube or SoundCloud change something. During a YouTube bot check, it can sign in with a spare account.
 - **Encrypted voice.** Discord requires DAVE, which lullaby gets from [dave-go](https://github.com/thomas-vilte/dave-go), in pure Go, so your bot stays one static binary.
 - **Yours to show.** The engine tells your bot what happens: a song started, ended, broke off or was skipped. Your bot shows that however it likes. Rem's Little Helper posts a card for each song, with buttons.
@@ -43,7 +44,7 @@ On a Raspberry Pi 5, against Lavalink 4.2.2 with youtube-source's newest build, 
 go get github.com/windrunner21/lullaby
 ```
 
-You need Go 1.26 or newer, disgo v0.19.6, and [ffmpeg](https://ffmpeg.org), which encodes every song to Opus: `sudo apt install ffmpeg`, or `brew install ffmpeg`.
+You need Go 1.26 or newer, disgo v0.20.0, and [ffmpeg](https://ffmpeg.org), which encodes every song to Opus: `sudo apt install ffmpeg`, or `brew install ffmpeg`.
 
 The backup is optional: [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), with [Bun](https://bun.sh) up to 1.3.14 to run YouTube's JavaScript, since yt-dlp doesn't support newer Bun yet (`curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"`). Without them, everything plays but other sites' links, with no backup.
 
@@ -109,7 +110,7 @@ track, place, err := music.Play(ctx, lullaby.Request{GuildID: guildID, ChannelID
 
 A `Track` is one song: `Song()` gives its title, artist, length and link, `Played()` how far it has played, `Cover()` its best picture, `Autoplay()` whether your bot chose it by itself, and `Meta` whatever your bot gave `Request.Meta`, like who asked and where. Songs asked for without `Next` go ahead of the ones queued with `Request.Autoplay`, which play only in the player already in voice, at once only if nothing plays and nothing waits there: `Play` never joins voice for one, so a pick found as the music stopped can't bring the bot back, and fails with `ErrStopped`.
 
-Your `Events` hear what happens: `Started` when a song from the queue starts by itself, `Ended` when one is over by itself or skipped (with who skipped it, or why it broke off), `Left` when the engine leaves voice by itself, after nothing played or a song stayed paused for a while, and `QueueChanged` when a song that won't start is passed over. A song you stop isn't told about: `Stop` and `Disconnected` return it. The engine never calls events while holding its own lock, so they may call it back, and your bot may call the engine while holding a lock its events take. They can run at the same time, for different servers or for one, and in no set order: a song that breaks off as soon as it starts can be `Ended` before it's `Started`. `Playing` says what plays now.
+Your `Events` hear what happens: `Started` when a song from the queue starts by itself, `Ended` when one is over by itself or skipped (with who skipped it, or why it broke off), `Left` when the engine leaves voice by itself (after nothing played, a song stayed paused for a while, or the voice audio sender stopped unexpectedly while connected), and `QueueChanged` when a song that won't start is passed over. A song you stop isn't told about: `Stop` and `Disconnected` return it. The engine never calls events while holding its own lock, so they may call it back, and your bot may call the engine while holding a lock its events take. They can run at the same time, for different servers or for one, and in no set order: a song that breaks off as soon as it starts can be `Ended` before it's `Started`. `Playing` says what plays now.
 
 What the engine hands you is yours: `Song()`, `UpNext`, `Suggest`, `SuggestFor` and `Radio` return copies. Errors and logs have the links in them redacted, since a link's query can hold a token.
 
@@ -127,6 +128,8 @@ The engine leaves a channel 2 minutes after the music stops, 30 seconds after `J
 | `FFmpeg` | ffmpeg's path, or its name on `PATH`; `New` fails without it | `"ffmpeg"` |
 | `YTDLP`, `Bun` | yt-dlp's and Bun's paths or names, for the backup | no backup |
 | `Cache` | where yt-dlp keeps what it learned about YouTube's JavaScript | yt-dlp's own |
+| `SongCache` | dedicated folder (owned by one engine) where user-requested songs' Opus frames and metadata are kept on disk so repeats skip YouTube audio lookups and ffmpeg; private/credential-bearing links are never cached, and `Autoplay` picks play from cache without writing new entries | off |
+| `SongCacheSize` | maximum bytes of committed songs in `SongCache`, evicting least recently played first; zero or less is 512 MiB; songs over the smaller of 32 MiB (~33 minutes) and `SongCacheSize` aren't cached (active recordings use a separate bounded temporary budget up to `max(32 MiB, SongCacheSize/4)`) | 512 MiB |
 | `Cookies` | a spare YouTube account's `cookies.txt`, for bot checks; needs `YTDLP` | never signing in |
 | `AllowPrivateLinks` | let songs come from the bot host's own network, like a music server at home; see below | off |
 | `SearchMemory` | how long a search is reused for the same words, up to 1000 searches; one that found nothing is believed for a minute at most. A day suits friends who play the same songs again, though a day-old search may miss a new release. Radios are kept as long, up to 200 | 10 minutes |
@@ -171,6 +174,7 @@ lullaby also keeps strangers' links from costing much: yt-dlp's answer, playlist
 - **Call `JoinEarly` and `GetReady` from autocomplete**, with the typist's voice channel, and use `SuggestFor`, with who's typing, for the choices. By the time they press Enter, the bot is in voice, ffmpeg is running, and a pasted link, or the first song suggested, is usually found.
 - **Tell Discord to wait while `Play` works, not before**: start `DeferCreateMessage` in a goroutine, call `Play`, then wait for the defer before editing the answer. Each answer to Discord can take 0.2–0.4 s, longer than finding a YouTube song. [`examples/bot`](examples/bot/main.go) does this.
 - **Use a lean ffmpeg** (above): it starts in 0.2 ms rather than about 95 ms, which shows wherever a song gets an ffmpeg that wasn't started ahead, and each ffmpeg running takes a sixth of the memory or less.
+- **Set `GOMEMLIMIT` on small machines** (like `GOMEMLIMIT=256MiB` on a 1–2 GB Raspberry Pi) so Go's garbage collector returns pooled buffers promptly instead of letting the heap double under the default `GOGC=100`.
 - **Keep one engine** for every server. It keeps its connections to the sites open between songs, remembers searches (10 minutes, or `SearchMemory`), and shares lookups between people asking for the same song. If you pass your own `Config.HTTP`, keep its connections open for minutes, as `NewClient` does, and base it on an `*http.Transport`: with another kind of transport, lullaby has to look up each request's host itself before sending it, one more DNS lookup each time.
 
 ## Keeping YouTube working
