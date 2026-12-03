@@ -255,17 +255,39 @@ func (c *Cache) Meta(key string) (meta []byte, drop func(), ok bool) {
 	return meta, func() { c.dropIfSame(id, info) }, true
 }
 
+var (
+	// ErrPastEnd is returned when a seek position lands at or past the end of the audio.
+	ErrPastEnd = errors.New("past end of song")
+	// ErrNotCached is returned by OpenStreamAt when the song isn't in the cache
+	// (or was corrupt and dropped).
+	ErrNotCached = errors.New("not in cache")
+)
+
 // OpenStream opens key from disk as a Stream of 20 ms Opus frames without
 // starting ffmpeg, verifying the file size against its header and updating
 // LRU recency.
 func (c *Cache) OpenStream(ctx context.Context, key string) (*Stream, bool) {
+	s, err := c.OpenStreamAt(ctx, ctx, key, 0)
+	return s, err == nil
+}
+
+// OpenStreamAt is OpenStream starting at offset at within the cached song
+// (truncated to the 20 ms frame boundary). Played counts forward from that
+// position. wait bounds the initial frame scan; life bounds the returned
+// stream's reader goroutine. It returns ErrPastEnd (without dropping the cache
+// entry) when at lands at or past the song's last frame, ErrNotCached on a miss
+// or corrupt entry, or wait.Err() if wait is canceled while skipping.
+func (c *Cache) OpenStreamAt(wait, life context.Context, key string, at time.Duration) (*Stream, error) {
+	if at < 0 {
+		at = 0
+	}
 	id := cacheKey(key)
 	now := time.Now()
 	c.mu.Lock()
 	e, ok := c.entries[id]
 	if !ok {
 		c.mu.Unlock()
-		return nil, false
+		return nil, ErrNotCached
 	}
 	needChtimes := now.Sub(e.touched) > touchInterval
 	c.seq++
@@ -278,7 +300,7 @@ func (c *Cache) OpenStream(ctx context.Context, key string) (*Stream, bool) {
 		if errors.Is(err, os.ErrNotExist) {
 			c.dropIfNotExist(id)
 		}
-		return nil, false
+		return nil, ErrNotCached
 	}
 	if needChtimes {
 		go func() {
@@ -294,7 +316,7 @@ func (c *Cache) OpenStream(ctx context.Context, key string) (*Stream, bool) {
 	info, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, false
+		return nil, ErrNotCached
 	}
 	br := getBufioReader(f)
 	totalSize, err := skipCacheHeader(br)
@@ -302,12 +324,93 @@ func (c *Cache) OpenStream(ctx context.Context, key string) (*Stream, bool) {
 		putBufioReader(br)
 		f.Close()
 		c.dropIfSame(id, info)
-		return nil, false
+		return nil, ErrNotCached
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	s := &Stream{cancel: cancel, frames: make(chan []byte, buffered), done: make(chan struct{}), reading: true}
-	go s.readCached(ctx, f, br, func() { c.dropIfSame(id, info) })
-	return s, true
+	skipFrames := int64(at / frame)
+	if skipFrames > 0 {
+		eof, serr := skipCachedFrames(wait, br, skipFrames)
+		if serr != nil {
+			putBufioReader(br)
+			f.Close()
+			if wait.Err() != nil && errors.Is(serr, wait.Err()) {
+				return nil, serr
+			}
+			c.dropIfSame(id, info)
+			return nil, ErrNotCached
+		}
+		if eof {
+			putBufioReader(br)
+			f.Close()
+			return nil, ErrPastEnd
+		}
+	}
+	streamCtx, cancel := context.WithCancel(life)
+	s := &Stream{
+		cancel:  cancel,
+		frames:  make(chan []byte, buffered),
+		ready:   make(chan struct{}),
+		done:    make(chan struct{}),
+		base:    time.Duration(skipFrames) * frame,
+		reading: true,
+	}
+	go s.readCached(streamCtx, f, br, skipFrames, func() { c.dropIfSame(id, info) })
+	return s, nil
+}
+
+// nextCachedHeader peeks the next LBY2 frame length header without advancing
+// past non-EOF frames. When the 0x0000 EOF sentinel is reached, it consumes the
+// sentinel and verifies no trailing bytes remain.
+func nextCachedHeader(br *bufio.Reader) (size int, eof bool, err error) {
+	raw, err := br.Peek(2)
+	if err != nil {
+		return 0, false, fmt.Errorf("cache: %w", unexpected(err))
+	}
+	n := int(binary.BigEndian.Uint16(raw[:2]))
+	if n == 0 {
+		_, _ = br.Discard(2)
+		if _, err := br.Peek(1); err != io.EOF {
+			return 0, false, errors.New("cache: trailing data after end")
+		}
+		return 0, true, nil
+	}
+	if n > maxOpusFrame {
+		return 0, false, fmt.Errorf("cache: invalid frame size %d", n)
+	}
+	return n, false, nil
+}
+
+// skipCachedFrames advances br past want 20 ms frames without allocating, and
+// checks that at least one frame remains afterward. eof is true when the valid
+// end-of-stream sentinel is reached at or before want.
+func skipCachedFrames(ctx context.Context, br *bufio.Reader, want int64) (eof bool, err error) {
+	var skipped int64
+	for skipped < want {
+		if skipped&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		n, hitEOF, rerr := nextCachedHeader(br)
+		if rerr != nil {
+			return false, rerr
+		}
+		if hitEOF {
+			if skipped == 0 {
+				return false, errors.New("cache: empty song")
+			}
+			return true, nil
+		}
+		if _, rerr := br.Discard(2 + n); rerr != nil {
+			return false, fmt.Errorf("cache: %w", unexpected(rerr))
+		}
+		skipped++
+	}
+	// Check whether want landed right on the EOF sentinel (0 remaining frames).
+	_, hitEOF, rerr := nextCachedHeader(br)
+	if rerr != nil {
+		return false, rerr
+	}
+	return hitEOF, nil
 }
 
 // Drop removes key from the cache immediately.

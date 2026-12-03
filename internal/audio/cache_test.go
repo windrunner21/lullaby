@@ -496,8 +496,9 @@ func TestStreamRecordCommitAndAbort(t *testing.T) {
 	})
 
 	t.Run("real ffmpeg round trip", func(t *testing.T) {
+		sys := systemFFmpeg(t)
 		ffmpeg := ffmpegPath(t)
-		aac := tone(t, ffmpeg, "-c:a", "aac", "-f", "adts")
+		aac := tone(t, sys, "-c:a", "aac", "-f", "adts")
 		c, err := OpenCache(t.TempDir(), 1<<20)
 		if err != nil {
 			t.Fatal(err)
@@ -868,6 +869,156 @@ func TestStreamClosePreventsDrainedCommit(t *testing.T) {
 	}
 }
 
+func TestCacheOpenStreamAt(t *testing.T) {
+	dir := t.TempDir()
+	c, err := OpenCache(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]byte{
+		{0x01, 0x10},
+		{0x02, 0x20},
+		{0x03, 0x30},
+		{0x04, 0x40},
+		{0x05, 0x50},
+	}
+	recordSong(t, c, "seekable", []byte(`{"title":"Seek"}`), want)
+
+	t.Run("zero starts at beginning", func(t *testing.T) {
+		s, err := c.OpenStreamAt(context.Background(), context.Background(), "seekable", 0)
+		if err != nil {
+			t.Fatalf("OpenStreamAt(0) = %v", err)
+		}
+		if got := s.Played(); got != 0 {
+			t.Errorf("initial Played = %v, want 0", got)
+		}
+		frames, serr := drainStream(t, s)
+		if serr != nil {
+			t.Fatalf("stream.Err() = %v", serr)
+		}
+		if len(frames) != len(want) {
+			t.Fatalf("got %d frames, want %d", len(frames), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(frames[i], want[i]) {
+				t.Errorf("frame %d = %x, want %x", i, frames[i], want[i])
+			}
+		}
+		if got := s.Played(); got != 5*frame {
+			t.Errorf("final Played = %v, want %v", got, 5*frame)
+		}
+	})
+
+	t.Run("mid-song skips exact frames and counts Played forward", func(t *testing.T) {
+		s, err := c.OpenStreamAt(context.Background(), context.Background(), "seekable", 3*frame)
+		if err != nil {
+			t.Fatalf("OpenStreamAt(60ms) = %v", err)
+		}
+		if got := s.Played(); got != 3*frame {
+			t.Errorf("initial Played = %v, want %v", got, 3*frame)
+		}
+		frames, serr := drainStream(t, s)
+		if serr != nil {
+			t.Fatalf("stream.Err() = %v", serr)
+		}
+		if len(frames) != 2 {
+			t.Fatalf("got %d frames, want 2", len(frames))
+		}
+		if !bytes.Equal(frames[0], want[3]) || !bytes.Equal(frames[1], want[4]) {
+			t.Errorf("frames = %x, want %x", frames, want[3:])
+		}
+		if got := s.Played(); got != 5*frame {
+			t.Errorf("final Played = %v, want %v", got, 5*frame)
+		}
+	})
+
+	t.Run("non-multiple truncates to 20ms boundary", func(t *testing.T) {
+		s, err := c.OpenStreamAt(context.Background(), context.Background(), "seekable", 55*time.Millisecond)
+		if err != nil {
+			t.Fatalf("OpenStreamAt(55ms) = %v", err)
+		}
+		if got := s.Played(); got != 2*frame {
+			t.Errorf("initial Played = %v, want %v", got, 2*frame)
+		}
+		frames, serr := drainStream(t, s)
+		if serr != nil {
+			t.Fatalf("stream.Err() = %v", serr)
+		}
+		if len(frames) != 3 || !bytes.Equal(frames[0], want[2]) {
+			t.Errorf("got %d frames starting %x, want 3 starting %x", len(frames), frames, want[2])
+		}
+	})
+
+	t.Run("exact end, past end, and huge offsets return ErrPastEnd without dropping cache", func(t *testing.T) {
+		// Include an offset > (1<<31)*20ms (~497 days) to guard 32-bit builds.
+		for _, at := range []time.Duration{5 * frame, 500 * time.Millisecond, 600 * 24 * time.Hour} {
+			s, err := c.OpenStreamAt(context.Background(), context.Background(), "seekable", at)
+			if !errors.Is(err, ErrPastEnd) || s != nil {
+				if s != nil {
+					s.Close()
+				}
+				t.Errorf("at %v: OpenStreamAt = %v, %v; want nil, ErrPastEnd", at, s, err)
+			}
+			if !c.Has("seekable") {
+				t.Errorf("at %v: cache entry was dropped", at)
+			}
+		}
+	})
+
+	t.Run("canceled wait aborts scan without dropping cache", func(t *testing.T) {
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		s, err := c.OpenStreamAt(canceled, context.Background(), "seekable", 3*frame)
+		if !errors.Is(err, context.Canceled) || s != nil {
+			if s != nil {
+				s.Close()
+			}
+			t.Errorf("canceled OpenStreamAt = %v, %v; want nil, context.Canceled", s, err)
+		}
+		if !c.Has("seekable") {
+			t.Error("cache entry was dropped after canceled scan")
+		}
+	})
+
+	t.Run("negative offset clamps to zero", func(t *testing.T) {
+		s, err := c.OpenStreamAt(context.Background(), context.Background(), "seekable", -50*time.Millisecond)
+		if err != nil {
+			t.Fatalf("OpenStreamAt(-50ms) = %v", err)
+		}
+		frames, serr := drainStream(t, s)
+		if serr != nil || len(frames) != len(want) {
+			t.Errorf("got %d frames, err=%v; want %d, nil", len(frames), serr, len(want))
+		}
+	})
+
+	t.Run("corrupt frame encountered while skipping drops entry", func(t *testing.T) {
+		badID := cacheID("bad-skip")
+		var buf bytes.Buffer
+		buf.WriteString(cacheMagic)
+		binary.Write(&buf, binary.BigEndian, uint32(2))
+		binary.Write(&buf, binary.BigEndian, int64(cacheHeaderSize+2+4))
+		buf.WriteString("{}")
+		binary.Write(&buf, binary.BigEndian, uint16(maxOpusFrame+1))
+		buf.Write([]byte{0, 0})
+		if err := os.WriteFile(filepath.Join(dir, badID+cacheExt), buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c2, err := OpenCache(dir, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, err := c2.OpenStreamAt(context.Background(), context.Background(), "bad-skip", 2*frame); !errors.Is(err, ErrNotCached) {
+			if s != nil {
+				s.Close()
+			}
+			t.Errorf("OpenStreamAt on corrupt file = %v, %v; want ErrNotCached", s, err)
+		}
+		if c2.Has("bad-skip") {
+			t.Error("corrupt cache entry wasn't dropped after skip failure")
+		}
+	})
+}
+
 func BenchmarkCacheHas(b *testing.B) {
 	c, err := OpenCache(b.TempDir(), DefaultCacheSize)
 	if err != nil {
@@ -952,5 +1103,44 @@ func BenchmarkCacheRead(b *testing.B) {
 			b.Fatal(err)
 		}
 		s.Close()
+	}
+}
+
+func BenchmarkCacheOpenStreamAt(b *testing.B) {
+	dir := b.TempDir()
+	meta := []byte(`{"id":"dQw4w9WgXcQ","title":"Bench"}`)
+	frameBytes := bytes.Repeat([]byte{0xfc}, 320)
+	const nFrames = 12000 // 4 minutes
+	totalSize := int64(cacheHeaderSize + len(meta) + nFrames*(2+len(frameBytes)) + 2)
+	var buf bytes.Buffer
+	buf.Grow(int(totalSize))
+	var hdr [cacheHeaderSize]byte
+	copy(hdr[:4], cacheMagic)
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(meta)))
+	binary.BigEndian.PutUint64(hdr[8:16], uint64(totalSize))
+	buf.Write(hdr[:])
+	buf.Write(meta)
+	var lb [2]byte
+	binary.BigEndian.PutUint16(lb[:], uint16(len(frameBytes)))
+	for range nFrames {
+		buf.Write(lb[:])
+		buf.Write(frameBytes)
+	}
+	buf.Write([]byte{0, 0})
+	if err := os.WriteFile(filepath.Join(dir, cacheID("bench-seek")+cacheExt), buf.Bytes(), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	c, err := OpenCache(dir, DefaultCacheSize)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		s, err := c.OpenStreamAt(context.Background(), context.Background(), "bench-seek", 2*time.Minute)
+		if err != nil {
+			b.Fatalf("OpenStreamAt: %v", err)
+		}
+		s.Close()
+		<-s.Done()
 	}
 }

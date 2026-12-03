@@ -17,7 +17,7 @@ lullaby runs in Rem's Little Helper, a Discord bot, on a Raspberry Pi 5, and was
 
 - **Songs from a name or a link.** A name is searched on YouTube Music. Links can be from YouTube, SoundCloud, Spotify, Apple Music, Deezer or Yandex Music. The last four don't give bots their songs, so lullaby reads the song's name, artists and length there, and plays the same song from YouTube Music, with the original's cover.
 - **Suggestions while someone types:** from memory, from an earlier search narrowed down to the words typed since, or from YouTube Music. Searches can be remembered for as long as you like, so a song typed again is suggested at once. Once they stop typing, the engine tries to look the first song up, within a budget, so picking it or pressing Enter can play it at once. Picking one plays it with YouTube Music's title, artist and cover.
-- **A queue in every server, without gaps.** The next song is ready, with its ffmpeg running, before the one playing ends, and takes over in the same 20 ms. A song can go to the front of the queue. Pause, skip and stop act at once. Signed audio links that expire mid-song refresh and resume seamlessly so multi-hour mixes keep playing.
+- **A queue in every server, without gaps.** The next song is ready, with its ffmpeg running, before the one playing ends, and takes over in the same 20 ms. A song can go to the front of the queue. Pause, skip and stop act at once, and `Seek` jumps within the playing song (synchronously from disk cache, or in the background while the current stream keeps playing on network streams). Signed audio links that expire mid-song refresh and resume seamlessly so multi-hour mixes keep playing.
 - **Songs like this one.** `Radio` gives YouTube Music's radio for a song, about 50 songs its app plays after it, for a bot that keeps the music going when the queue runs out. A pick queued with `Request.Autoplay` waits behind the songs people ask for, and plays without a gap like any other.
 - **Ready before Enter.** While someone is still typing, lullaby can join their voice channel, warm up the connection to YouTube, start an ffmpeg and look up a pasted link.
 - **Optional disk cache.** Point `Config.SongCache` at a dedicated folder to keep played songs' Opus frames on disk up to `Config.SongCacheSize`, dropping the least recently played first. Repeat plays of cached songs skip YouTube audio lookups and ffmpeg (catalog links like Spotify still match through the catalog after a restart).
@@ -52,7 +52,7 @@ lullaby is tested on Linux. On systems other than Unix, stopping yt-dlp may leav
 
 ### A lean ffmpeg
 
-Every song goes through ffmpeg, and a distribution's ffmpeg is built for everything ffmpeg can do: Debian's loads 213 libraries, for video, hardware and formats no song comes in, before it starts encoding. That costs about 95 ms each time one starts and 23 MB for each one waiting, and lullaby keeps up to three running at once.
+Every song goes through ffmpeg, and a distribution's ffmpeg is built for everything ffmpeg can do: Debian's loads 213 libraries, for video, hardware and formats no song comes in, before it starts encoding. That costs about 95 ms each time one starts and 23 MB for each one waiting, and lullaby keeps up to three running at once (briefly four while a seek opens).
 
 `make ffmpeg` builds one with only what lullaby uses: the audio formats songs come in, the Opus encoder, and the protocols lullaby passes ffmpeg, in one static 8 MB file with nothing to load. It's cross-compiled with [zig](https://ziglang.org) from pinned, checksummed sources, so any Linux machine can build it for any other: `bin/ffmpeg-linux-arm64` for a Raspberry Pi, or `TARGET=x86_64-linux-musl make ffmpeg` for amd64. Point `Config.FFmpeg` at it. On a Raspberry Pi 5:
 
@@ -103,7 +103,7 @@ track, place, err := music.Play(ctx, lullaby.Request{GuildID: guildID, ChannelID
 | `Suggest(ctx, words)` | `SuggestFor` without saying who's typing, so everyone's keystrokes replace each other's early lookups |
 | `JoinEarly`, `GetReady` | Get ready for someone typing: join their channel, warm up YouTube, start an ffmpeg |
 | `Radio(ctx, song)` | YouTube Music's radio for a song: about 50 songs to pick from when your bot chooses what plays next. Remembered like searches. A song without a YouTube video, like SoundCloud's, has none: `ErrNoRadio` |
-| `Pause`, `Skip`, `Stop`, `StopSong` | Control the music. `StopSong` stops only while a given song plays, so an old song's buttons can't stop a newer one |
+| `Pause`, `Seek`, `Skip`, `Stop`, `StopSong` | Control the music. `Seek(guildID, track, at)` moves the playing song (truncated to a 20 ms frame; `0` starts it over) without sending `Started` or `Ended`, keeping the next song's prepared stream intact; from disk cache it switches before returning, and on network streams the current stream keeps playing while the replacement opens in the background (skipping earlier HLS segments, or decoding through the downloader on progressive streams to preserve `netguard` and mid-song link refresh; if opening fails, playback continues uninterrupted). Like `Pause` and `StopSong`, it only acts while that `track` is playing, so an old song's buttons can't touch a newer one |
 | `Remove(guildID, track)` | Takes a song out of the queue before its turn, like a pick that's no longer wanted. A song that has started isn't removed |
 | `Playing`, `UpNext`, `UpNextTrack`, `Queue`, `Channel` | What's playing, what's next and how many after it, every song waiting, and where. `UpNextTrack` gives the next song's `Track`, for its `Meta`, and `Queue` a copy of the waiting songs' |
 | `Moved`, `Disconnected` | Pass on the bot's own voice state changes, when someone moves it or disconnects it |
@@ -114,7 +114,7 @@ Your `Events` hear what happens: `Started` when a song from the queue starts by 
 
 What the engine hands you is yours: `Song()`, `UpNext`, `Suggest`, `SuggestFor` and `Radio` return copies. Errors and logs have the links in them redacted, since a link's query can hold a token.
 
-The engine leaves a channel 2 minutes after the music stops, 30 seconds after `JoinEarly` if no song comes, and after a song has been paused for 10 minutes. A queue holds up to `MaxQueue` (100) songs.
+The engine leaves a channel `IdleFor` (2 minutes) after the music stops, 30 seconds after `JoinEarly` if no song comes, and after a song has been paused for `MaxPause` (10 minutes). A queue holds up to `MaxQueue` (100) songs.
 
 ### Config
 
@@ -151,7 +151,7 @@ The engine leaves a channel 2 minutes after the music stops, 30 seconds after `J
 | `songs.ErrNoAudio` | YouTube gave no plain audio link for the song, and there's no yt-dlp to try instead |
 | `songs.ErrBotCheck` | YouTube wants a sign-in to prove the bot isn't a bot; see below |
 
-`Radio` fails with `lullaby.ErrNoRadio` for a song without a YouTube video, like SoundCloud's.
+`Radio` fails with `lullaby.ErrNoRadio` for a song without a YouTube video, like SoundCloud's. `Seek` fails with `lullaby.ErrNotPlaying` if the song isn't playing anymore, and `lullaby.ErrCantSeek` for a negative position, a position at or past the song's length, an unknown-length stream sought past `0`, or a live stream.
 
 ### Packages
 

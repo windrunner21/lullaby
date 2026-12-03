@@ -355,6 +355,8 @@ type playerResponse struct {
 		Title         string `json:"title"`
 		Author        string `json:"author"`
 		LengthSeconds string `json:"lengthSeconds"`
+		IsLive        bool   `json:"isLive"`
+		IsLiveContent bool   `json:"isLiveContent"`
 		Thumbnail     struct {
 			Thumbnails []thumbnail `json:"thumbnails"`
 		} `json:"thumbnail"`
@@ -409,6 +411,7 @@ func (r playerResponse) song(id string, now time.Time) (songs.Song, error) {
 			URL:    audio.URL,
 			Header: http.Header{"User-Agent": {iosAgent}},
 			Size:   size,
+			Live:   d.IsLive || (d.IsLiveContent && seconds == 0),
 		},
 	}
 	if s, err := strconv.Atoi(r.StreamingData.ExpiresInSeconds); err == nil && s > 0 {

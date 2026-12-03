@@ -192,3 +192,24 @@ func TestYTDLPErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestYTDLPLive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		out  string
+		live bool
+	}{
+		{"is_live true", `{"title":"Radio","url":"https://radio.invalid/live","protocol":"https","is_live":true}`, true},
+		{"live_status is_live", `{"title":"Radio","url":"https://radio.invalid/live","protocol":"https","live_status":"is_live"}`, true},
+		{"was_live VOD", `{"title":"Replay","url":"https://radio.invalid/vod","protocol":"https","duration":120,"live_status":"was_live"}`, false},
+	} {
+		y, _ := fakeYTDLP("", "", tc.out, nil)
+		song, err := y.Lookup(context.Background(), "https://radio.invalid/stream")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if song.Audio.Live != tc.live {
+			t.Errorf("%s: Audio.Live = %v, want %v", tc.name, song.Audio.Live, tc.live)
+		}
+	}
+}

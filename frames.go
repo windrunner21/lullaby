@@ -60,6 +60,19 @@ func (f *frames) play(song opus, started func()) {
 	f.setSongLocked(song)
 }
 
+// replace switches the playing song from want to next without disturbing f.next
+// or an unfired started callback, reporting whether want was still active
+// (false if runOut already moved on).
+func (f *frames) replace(want, next opus) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.song != want {
+		return false
+	}
+	f.setSongLocked(next)
+	return true
+}
+
 // queue has next take over once the playing song runs out.
 func (f *frames) queue(next opus) {
 	f.mu.Lock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"time"
@@ -42,6 +43,32 @@ func (e *Engine) markNoCache(t *Track) {
 	e.mu.Lock()
 	t.noCache = true
 	e.mu.Unlock()
+}
+
+// audioOwner ties reactive link refreshes to one stream instance so candidate
+// streams never mutate t.song.Audio before winning installation, and a surviving
+// stream keeps publishing refreshes even after a later Seek fails.
+type audioOwner struct {
+	stream *audio.Stream // set under e.mu once installed on t
+	latest songs.Audio   // latest refreshed audio, guarded by e.mu
+}
+
+// trackRefreshedAudio returns an onRefresh callback bound to owner. Before
+// owner.stream is installed it buffers the refresh in owner.latest; once
+// installed it publishes straight to t.song.Audio while t.stream == owner.stream.
+func (e *Engine) trackRefreshedAudio(t *Track, owner *audioOwner) func(songs.Audio) {
+	return func(a songs.Audio) {
+		if t == nil {
+			return
+		}
+		e.mu.Lock()
+		cp := ownedAudio(a)
+		owner.latest = cp
+		if !t.ending && owner.stream != nil && t.stream == owner.stream {
+			t.song.Audio = ownedAudio(cp)
+		}
+		e.mu.Unlock()
+	}
 }
 
 // start plays query in a voice channel, or puts it in the queue when a song is
@@ -153,18 +180,31 @@ func (e *Engine) startPick(ctx context.Context, guildID snowflake.ID, query stri
 
 	// Nothing waits, so it's next or plays now: its stream starts at once.
 	life := e.life()
-	stream, err := e.openStreamBounded(ctx, life, nil, song, t.noCache, t.autoplay, t.refreshLink, 0, func() { e.markNoCache(t) })
+	owner := &audioOwner{}
+	res, err := e.openStreamBounded(ctx, life, openOpts{
+		song:        t.song, // sanitized by setFound; raw private link stays in t.refreshLink
+		noCache:     t.noCache,
+		noRecord:    t.autoplay,
+		refreshLink: t.refreshLink,
+		onPrivate:   func() { e.markNoCache(t) },
+		onRefresh:   e.trackRefreshedAudio(t, owner),
+	})
 	if err != nil {
 		return 0, err
 	}
-	t.stream, t.cover = stream, e.coverAhead(song)
+	cover := e.coverAhead(res.song)
 	e.mu.Lock()
+	if owner.latest.URL != "" {
+		res.song.Audio = ownedAudio(owner.latest)
+	}
+	owner.stream = res.stream
+	t.song, t.live, t.stream, t.cover = res.song, res.live, res.stream, cover
 	place, displaced, err := e.pickLocked(ctx, guildID, p, t, next)
 	e.mu.Unlock()
 	closeStreams(displaced)
 	switch {
 	case err != nil:
-		stream.Close()
+		res.stream.Close()
 	case place > 0:
 		go e.prepare(guildID)
 	}
@@ -227,7 +267,7 @@ func (e *Engine) playNow(ctx context.Context, guildID, channelID snowflake.ID, q
 	}
 	joined := make(chan joining, 1)
 	go func() {
-		p, err := e.join(life, guildID, channelID, idleFor)
+		p, err := e.join(life, guildID, channelID, IdleFor)
 		joined <- joining{p, err, time.Since(asked)}
 	}()
 
@@ -250,25 +290,41 @@ func (e *Engine) playNow(ctx context.Context, guildID, channelID snowflake.ID, q
 		t.setFound(query, song, cacheable)
 	}
 	found := time.Since(asked)
-	if stream, err = e.openStreamBounded(ctx, life, stream, t.song, t.noCache, t.autoplay, t.refreshLink, 0, func() { e.markNoCache(t) }); err != nil {
+	owner := &audioOwner{}
+	res, err := e.openStreamBounded(ctx, life, openOpts{
+		stream:      stream,
+		song:        t.song,
+		noCache:     t.noCache,
+		noRecord:    t.autoplay,
+		refreshLink: t.refreshLink,
+		onPrivate:   func() { e.markNoCache(t) },
+		onRefresh:   e.trackRefreshedAudio(t, owner),
+	})
+	if err != nil {
 		return 0, err
 	}
-	t.cover = e.coverAhead(t.song)
+	cover := e.coverAhead(res.song)
+	e.mu.Lock()
+	if owner.latest.URL != "" {
+		res.song.Audio = ownedAudio(owner.latest)
+	}
+	owner.stream = res.stream
+	t.song, t.live, t.stream, t.cover = res.song, res.live, res.stream, cover
+	title, since := t.song.Title, t.asked
+	e.mu.Unlock()
 	var j joining
 	select {
 	case j = <-joined:
 	case <-ctx.Done():
 		// Joining goes on, and the player leaves again if nothing plays.
-		stream.Close()
+		res.stream.Close()
 		return 0, ctx.Err()
 	}
 	if j.err != nil {
-		stream.Close()
+		res.stream.Close()
 		return 0, fmt.Errorf("%w: %w", ErrJoin, j.err)
 	}
 
-	t.stream = stream
-	title, since := t.song.Title, t.asked
 	return e.begin(guildID, j.p, t, next, func() {
 		args := []any{slog.String("song", title), slog.Duration("found after", found),
 			slog.Duration("joined after", j.after), slog.Duration("first frame after", time.Since(asked))}
@@ -422,10 +478,19 @@ func (e *Engine) getReady(ctx, life context.Context, cancel context.CancelFunc, 
 			song.Link = cleanPrivateLink(song.Link)
 		}
 	}
-	var stream *audio.Stream
+	var res openResult
+	owner := &audioOwner{}
 	err := ctx.Err()
 	if err == nil {
-		stream, err = e.openStream(ctx, life, nil, song, noCache, t.autoplay, refreshLink, audio.PreparedAhead, func() { e.markNoCache(t) })
+		res, err = e.openStream(ctx, life, openOpts{
+			song:        song,
+			noCache:     noCache,
+			noRecord:    t.autoplay,
+			refreshLink: refreshLink,
+			ahead:       audio.PreparedAhead,
+			onPrivate:   func() { e.markNoCache(t) },
+			onRefresh:   e.trackRefreshedAudio(t, owner),
+		})
 	}
 
 	e.mu.Lock()
@@ -452,10 +517,14 @@ func (e *Engine) getReady(ctx, life context.Context, cancel context.CancelFunc, 
 			go e.events.QueueChanged(guildID)
 		}
 	case current:
-		t.song, t.stream, t.cover = song, stream, e.coverAheadWith(life, song)
-		p.frames.queue(stream)
+		if owner.latest.URL != "" {
+			res.song.Audio = ownedAudio(owner.latest)
+		}
+		owner.stream = res.stream
+		t.song, t.live, t.stream, t.cover = res.song, res.live, res.stream, e.coverAheadWith(life, res.song)
+		p.frames.queue(res.stream)
 	default:
-		discard = stream // the queue changed meanwhile
+		discard = res.stream // the queue changed meanwhile
 	}
 	e.mu.Unlock()
 	if warnErr != nil {
@@ -484,24 +553,140 @@ func (e *Engine) fresh(ctx, life context.Context, song songs.Song, refreshLink s
 	return song, true
 }
 
+// openOpts configures openStream for initial Play, pre-buffering, and Seek.
+type openOpts struct {
+	stream      *audio.Stream
+	song        songs.Song
+	noCache     bool
+	noRecord    bool
+	seeking     bool // true when called from finishSeek
+	refreshLink string
+	ahead       int
+	at          time.Duration
+	onPrivate   func()
+	onRefresh   func(songs.Audio)
+}
+
+// openResult is what openStream produces: the stream, any re-resolved song
+// metadata, and whether the stream turned out to be live.
+type openResult struct {
+	stream *audio.Stream
+	song   songs.Song
+	live   bool
+}
+
+// seekJob carries the immutable snapshot for an asynchronous Seek open.
+type seekJob struct {
+	ctx         context.Context
+	life        context.Context
+	cancel      context.CancelFunc
+	guildID     snowflake.ID
+	p           *player
+	t           *Track
+	gen         uint64
+	song        songs.Song
+	noCache     bool
+	refreshLink string
+	at          time.Duration
+}
+
+// finishSeek opens the replacement stream for Seek in the background while the
+// old stream keeps playing, waits for its first frame, and atomically swaps it
+// into t and p.frames if this seek is still current. If opening fails, playback
+// continues uninterrupted on the existing stream.
+func (e *Engine) finishSeek(job seekJob) {
+	defer job.cancel()
+	song, noCache := job.song, job.noCache
+	if song.Audio.URL != "" {
+		var cacheable bool
+		song, cacheable = e.fresh(job.ctx, job.life, song, job.refreshLink)
+		if !cacheable {
+			noCache = true
+			song.Link = cleanPrivateLink(song.Link)
+		}
+	}
+	owner := &audioOwner{}
+	res, err := e.openStream(job.ctx, job.life, openOpts{
+		song:        song,
+		noCache:     noCache,
+		noRecord:    true,
+		seeking:     true,
+		refreshLink: job.refreshLink,
+		at:          job.at,
+		onPrivate:   func() { e.markNoCache(job.t) },
+		onRefresh:   e.trackRefreshedAudio(job.t, owner),
+	})
+	if err == nil {
+		if werr := res.stream.WaitReady(job.ctx); werr != nil {
+			res.stream.Close()
+			res.stream = nil
+			err = werr
+		}
+	}
+
+	e.mu.Lock()
+	if !e.seekCurrentLocked(job.guildID, job.p, job.t, job.gen) {
+		e.mu.Unlock()
+		if res.stream != nil {
+			res.stream.Close()
+		}
+		return
+	}
+	job.t.stopSeek = nil
+	job.t.seeking = false
+	if res.live {
+		job.t.live = true
+	}
+	if noCache {
+		job.t.noCache = true
+	}
+	if err != nil {
+		e.mu.Unlock()
+		if !errors.Is(err, context.Canceled) && !e.over() {
+			if errors.Is(err, io.EOF) || errors.Is(err, audio.ErrPastEnd) || errors.Is(err, ErrCantSeek) {
+				e.logger().Debug("seek past end or unseekable, keeping current playback", redact.Attr(err))
+			} else {
+				e.logger().Warn("seek failed, keeping current playback", redact.Attr(err))
+			}
+		}
+		return
+	}
+	oldStream := job.t.stream
+	if oldStream == nil || !job.p.frames.replace(oldStream, res.stream) {
+		e.mu.Unlock()
+		res.stream.Close()
+		return
+	}
+	if owner.latest.URL != "" {
+		res.song.Audio = ownedAudio(owner.latest)
+	}
+	owner.stream = res.stream
+	job.t.song = res.song
+	job.t.stream = res.stream
+	e.mu.Unlock()
+	oldStream.Close()
+}
+
 // openSong starts turning a found song into frames.
 func (e *Engine) openSong(ctx context.Context, song songs.Song) (*audio.Stream, error) {
-	return e.openStream(ctx, ctx, nil, song, false, false, "", 0, nil)
+	res, err := e.openStream(ctx, ctx, openOpts{song: song})
+	return res.stream, err
 }
 
 // feed gives a started stream its song's audio.
 func (e *Engine) feed(ctx context.Context, stream *audio.Stream, song songs.Song) (*audio.Stream, error) {
-	return e.openStream(ctx, ctx, stream, song, false, false, "", 0, nil)
+	res, err := e.openStream(ctx, ctx, openOpts{stream: stream, song: song})
+	return res.stream, err
 }
 
 // openStreamBounded opens or feeds song while waiting until ctx (or life) ends
 // at most; the resulting stream lives as long as life.
-func (e *Engine) openStreamBounded(ctx, life context.Context, stream *audio.Stream, song songs.Song, noCache, autoplay bool, refreshLink string, aheadBytes int, onPrivate func()) (*audio.Stream, error) {
+func (e *Engine) openStreamBounded(ctx, life context.Context, opts openOpts) (openResult, error) {
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(life, cancel)
 	defer stop()
-	return e.openStream(wait, life, stream, song, noCache, autoplay, refreshLink, aheadBytes, onPrivate)
+	return e.openStream(wait, life, opts)
 }
 
 // openStream turns song into an audio.Stream: straight from the disk cache if
@@ -509,78 +694,137 @@ func (e *Engine) openStreamBounded(ctx, life context.Context, stream *audio.Stre
 // pieces or HLS segments. Playlists FetchHLS leaves alone, like live streams,
 // get an ffmpeg that reads them itself. wait bounds playlist fetches and live
 // fallback lookups; life bounds the running stream and download.
-func (e *Engine) openStream(wait, life context.Context, stream *audio.Stream, song songs.Song, noCache, autoplay bool, refreshLink string, aheadBytes int, onPrivate func()) (*audio.Stream, error) {
+func (e *Engine) openStream(wait, life context.Context, opts openOpts) (openResult, error) {
+	stream, song, noCache := opts.stream, opts.song, opts.noCache
 	closeStream := func() {
 		if stream != nil {
 			stream.Close()
+			stream = nil
 		}
 	}
 	if err := wait.Err(); err != nil {
 		closeStream()
-		return nil, err
+		return openResult{}, err
 	}
-	if cached, ok := e.openCached(life, song, noCache); ok {
-		closeStream()
-		return cached, nil
+	if !opts.seeking {
+		if cached, cerr := e.openCachedAt(wait, life, song, noCache, opts.at); cerr == nil {
+			closeStream()
+			return openResult{stream: cached, song: song}, nil
+		} else if errors.Is(cerr, audio.ErrPastEnd) {
+			closeStream()
+			return openResult{}, cerr
+		}
 	}
 	if song.Audio.URL == "" && e.finder != nil {
 		var cacheable bool
 		var err error
-		if song, cacheable, err = e.reResolve(wait, life, song, refreshLink); err != nil {
+		if song, cacheable, err = e.reResolve(wait, life, song, opts.refreshLink); err != nil {
 			closeStream()
-			return nil, err
+			return openResult{}, err
 		}
 		if !cacheable {
 			noCache = true
-			if onPrivate != nil {
-				onPrivate()
+			if opts.onPrivate != nil {
+				opts.onPrivate()
 			}
 		}
 	}
-	if stream == nil {
-		var err error
-		if stream, err = e.ffmpegFor(life); err != nil {
-			return nil, err
-		}
+	if opts.seeking && (song.Audio.Live || (opts.at > 0 && song.Length <= 0)) {
+		closeStream()
+		return openResult{song: song, live: song.Audio.Live}, ErrCantSeek
 	}
-	noRecord := noCache || autoplay
+	if opts.at > 0 {
+		// Pre-started streams don't have -ss; start a fresh ffmpeg at opts.at.
+		closeStream()
+	}
+	noRecord := noCache || opts.noRecord || opts.at > 0
 	if !song.Audio.Playlist {
+		if stream == nil {
+			if err := wait.Err(); err != nil {
+				return openResult{}, err
+			}
+			var err error
+			if opts.at > 0 {
+				stream, err = audio.StartAt(life, e.ffmpeg, opts.at, opts.at)
+			} else {
+				stream, err = e.ffmpegFor(life)
+			}
+			if err != nil {
+				return openResult{}, err
+			}
+		}
 		rec := e.startRecord(song, noRecord)
 		stream.Record(rec)
-		stream.Feed(audio.Fetch(life, e.http, e.source(life, song, refreshLink, aheadBytes, rec, onPrivate)))
-		return stream, nil
+		stream.Feed(audio.Fetch(life, e.http, e.source(life, song, opts.refreshLink, opts.ahead, rec, opts.onPrivate, opts.onRefresh)))
+		return openResult{stream: stream, song: song}, nil
+	}
+	// On at == 0, start ffmpeg before fetching the playlist so its ~95 ms
+	// cold start on the Pi overlaps the HTTP fetch. On at > 0, probe first so
+	// we know the intra-segment remainder and avoid spawning two ffmpegs on
+	// encrypted VOD fallbacks.
+	if stream == nil && opts.at == 0 {
+		if err := wait.Err(); err != nil {
+			return openResult{}, err
+		}
+		var err error
+		if stream, err = e.ffmpegFor(life); err != nil {
+			return openResult{}, err
+		}
 	}
 	rec := e.startRecord(song, noRecord)
-	pieces, effective, err := audio.FetchHLS(wait, life, e.http, e.source(life, song, refreshLink, aheadBytes, rec, onPrivate))
+	pieces, effective, rem, err := audio.FetchHLSAt(wait, life, e.http, e.source(life, song, opts.refreshLink, opts.ahead, rec, opts.onPrivate, opts.onRefresh), opts.at)
 	if err == nil {
+		if err := wait.Err(); err != nil {
+			pieces.Close()
+			rec.Abort()
+			closeStream()
+			return openResult{}, err
+		}
+		if stream == nil {
+			stream, err = audio.StartAt(life, e.ffmpeg, rem, opts.at)
+			if err != nil {
+				pieces.Close()
+				rec.Abort()
+				return openResult{}, err
+			}
+		}
 		stream.Record(rec)
 		stream.Feed(pieces)
-		return stream, nil
+		return openResult{stream: stream, song: song}, nil
 	}
 	rec.Abort()
+	closeStream()
+	if errors.Is(err, audio.ErrPastEnd) {
+		return openResult{}, err
+	}
 	if errors.Is(err, audio.ErrTooBig) || errors.Is(err, netguard.ErrPrivate) {
 		// Not left to ffmpeg, which would read it all, or go where it was
 		// refused.
-		stream.Close()
-		return nil, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
+		return openResult{}, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
 	}
 	if wait.Err() != nil {
-		stream.Close()
-		return nil, wait.Err()
+		return openResult{}, wait.Err()
+	}
+	isLive := errors.Is(err, audio.ErrLive)
+	if isLive && opts.seeking {
+		return openResult{song: song, live: true}, ErrCantSeek
 	}
 	if !errors.Is(err, audio.ErrNotSimple) {
 		e.logger().Debug("reading the playlist failed, ffmpeg will try", redact.Attr(err))
 	}
-	stream.Close()
 	if e.guardLinks {
 		if err := netguard.CheckLink(wait, effective.URL); err != nil {
 			if wait.Err() != nil {
-				return nil, wait.Err()
+				return openResult{}, wait.Err()
 			}
-			return nil, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
+			return openResult{}, fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
 		}
 	}
-	return audio.Open(life, e.ffmpeg, effective)
+	if err := wait.Err(); err != nil {
+		return openResult{}, err
+	}
+	s, err := audio.OpenAt(life, e.ffmpeg, effective, opts.at)
+	return openResult{stream: s, song: song, live: isLive}, err
 }
 
 // reResolve fetches a live audio link when song came from the disk cache and
@@ -615,7 +859,7 @@ func refreshTarget(song songs.Song, refreshLink string) string {
 	return lookupLink(song)
 }
 
-func (e *Engine) source(life context.Context, song songs.Song, refreshLink string, aheadBytes int, rec *audio.Recorder, onPrivate func()) audio.Source {
+func (e *Engine) source(life context.Context, song songs.Song, refreshLink string, aheadBytes int, rec *audio.Recorder, onPrivate func(), onRefresh func(songs.Audio)) audio.Source {
 	src := audio.Source{
 		URL:      song.Audio.URL,
 		Header:   song.Audio.Header,
@@ -638,6 +882,9 @@ func (e *Engine) source(life context.Context, song songs.Song, refreshLink strin
 			if onPrivate != nil {
 				onPrivate()
 			}
+		}
+		if onRefresh != nil {
+			onRefresh(again.Audio)
 		}
 		cur = again.Audio.URL
 		e.logger().Debug("refreshed expired audio link", slog.String("song", title))
@@ -665,6 +912,11 @@ func (e *Engine) moved(guildID snowflake.ID, from, to opus) {
 		return
 	}
 	old := p.playing
+	stopSeek := old.stopSeek
+	old.stopSeek = nil
+	old.seeking = false
+	old.ending = true
+	old.seekGen++
 	p.playing, p.paused = nil, false
 	p.frames.pause(false)
 	if to != nil {
@@ -678,10 +930,15 @@ func (e *Engine) moved(guildID snowflake.ID, from, to opus) {
 	}
 	late := p.playing == nil && len(p.queue) > 0 // the next song wasn't ready in time
 	if p.playing == nil && !late {
-		p.idle.Reset(idleFor)
+		p.resetIdleLocked(IdleFor)
+	} else {
+		p.stopIdleLocked()
 	}
 	now := p.playing
 	e.mu.Unlock()
+	if stopSeek != nil {
+		stopSeek()
+	}
 	go e.afterMove(guildID, old, now, from, late)
 }
 
@@ -772,7 +1029,7 @@ func (e *Engine) advanceLocked(guildID snowflake.ID, p *player) *Track {
 			return nil
 		}
 		if len(p.queue) == 0 {
-			p.idle.Reset(idleFor)
+			p.resetIdleLocked(IdleFor)
 			return nil
 		}
 		t := p.queue[0]

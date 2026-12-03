@@ -40,6 +40,8 @@ type Audio struct {
 	// Playlist is true when URL is an HLS playlist of short pieces, the way
 	// SoundCloud and live streams come.
 	Playlist bool
+	// Live is true for a live stream, which has no fixed end and can't be sought.
+	Live bool
 	// Ready is when YouTube says URL starts working, or zero. It turns links
 	// from yt-dlp down for a moment after handing them out.
 	Ready time.Time

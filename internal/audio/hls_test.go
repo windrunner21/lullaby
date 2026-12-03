@@ -118,7 +118,7 @@ func TestGetPiecesInOrder(t *testing.T) {
 		links = append(links, fmt.Sprintf("%s/%d", srv.URL, i))
 	}
 	var got bytes.Buffer
-	err := getPieces(context.Background(), srv.Client(), Source{}, playlistInfo{pieces: links}, 0, func(b []byte) error {
+	err := getPieces(context.Background(), srv.Client(), Source{}, playlistInfo{pieces: links}, -1, 0, 0, func(b []byte) error {
 		got.Write(b)
 		got.WriteByte(' ')
 		return nil
@@ -184,7 +184,7 @@ func TestGetPiecesCancelsInFlightOnError(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	err := getPieces(context.Background(), srv.Client(), Source{}, playlistInfo{pieces: []string{srv.URL + "/0", srv.URL + "/1"}}, 0, func([]byte) error {
+	err := getPieces(context.Background(), srv.Client(), Source{}, playlistInfo{pieces: []string{srv.URL + "/0", srv.URL + "/1"}}, -1, 0, 0, func([]byte) error {
 		return nil
 	})
 	if err == nil {
@@ -763,6 +763,119 @@ func TestFetchHLSScopesSensitiveHeadersToOrigin(t *testing.T) {
 	if otherUA != "test-agent" {
 		t.Errorf("cross-origin User-Agent = %q, want test-agent", otherUA)
 	}
+}
+
+func TestFetchHLSAtSkipsSegmentsAndClassifiesLive(t *testing.T) {
+	t.Run("skips whole segments, preserves EXT-X-MAP, and refreshes after skip", func(t *testing.T) {
+		var mu sync.Mutex
+		var requested []string
+		expiredOnce := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requested = append(requested, r.URL.Path+"?"+r.URL.RawQuery)
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/list.m3u8":
+				tok := r.URL.Query().Get("t")
+				io.WriteString(w, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4?t="+tok+"\"\n"+
+					"#EXTINF:10.0,\np0.m4s?t="+tok+"\n"+
+					"#EXTINF:10.0,\np1.m4s?t="+tok+"\n"+
+					"#EXTINF:10.0,\np2.m4s?t="+tok+"\n"+
+					"#EXTINF:10.0,\np3.m4s?t="+tok+"\n"+
+					"#EXT-X-ENDLIST\n")
+			case "/init.mp4":
+				io.WriteString(w, "INIT|")
+			case "/p2.m4s":
+				mu.Lock()
+				first := !expiredOnce
+				if first {
+					expiredOnce = true
+				}
+				mu.Unlock()
+				if first && r.URL.Query().Get("t") == "old" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				io.WriteString(w, "P2|")
+			case "/p3.m4s":
+				io.WriteString(w, "P3")
+			default:
+				t.Errorf("unexpected fetch of skipped piece %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		src := Source{
+			URL:      srv.URL + "/list.m3u8?t=old",
+			Playlist: true,
+			Refresh: func(context.Context) (Source, error) {
+				return Source{URL: srv.URL + "/list.m3u8?t=new", Playlist: true}, nil
+			},
+		}
+		r, _, rem, err := FetchHLSAt(context.Background(), context.Background(), srv.Client(), src, 23*time.Second)
+		if err != nil {
+			t.Fatalf("FetchHLSAt: %v", err)
+		}
+		if rem != 3*time.Second {
+			t.Errorf("remainder = %v, want 3s", rem)
+		}
+		if got := string(readAll(t, r)); got != "INIT|P2|P3" {
+			t.Errorf("data = %q, want INIT|P2|P3", got)
+		}
+	})
+
+	t.Run("past total duration returns ErrPastEnd", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, "#EXTM3U\n#EXTINF:2.0,\np0.ts\n#EXTINF:2.0,\np1.ts\n#EXT-X-ENDLIST\n")
+		}))
+		defer srv.Close()
+		_, _, _, err := FetchHLSAt(context.Background(), context.Background(), srv.Client(), Source{URL: srv.URL + "/list.m3u8", Playlist: true}, 5*time.Second)
+		if !errors.Is(err, ErrPastEnd) {
+			t.Errorf("FetchHLSAt past end = %v, want ErrPastEnd", err)
+		}
+	})
+
+	t.Run("incomplete EXTINF disables segment skipping instead of misaligning", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/list.m3u8":
+				// First URI lacks #EXTINF; second has #EXTINF:10.0. Must fall back to piece 0.
+				io.WriteString(w, "#EXTM3U\np0.ts\n#EXTINF:10.0,\np1.ts\n#EXT-X-ENDLIST\n")
+			case "/p0.ts":
+				io.WriteString(w, "P0|")
+			case "/p1.ts":
+				io.WriteString(w, "P1")
+			}
+		}))
+		defer srv.Close()
+		r, _, rem, err := FetchHLSAt(context.Background(), context.Background(), srv.Client(), Source{URL: srv.URL + "/list.m3u8", Playlist: true}, 5*time.Second)
+		if err != nil {
+			t.Fatalf("FetchHLSAt: %v", err)
+		}
+		if rem != 5*time.Second {
+			t.Errorf("remainder = %v, want full 5s fallback", rem)
+		}
+		if got := string(readAll(t, r)); got != "P0|P1" {
+			t.Errorf("data = %q, want P0|P1 (starting from piece 0)", got)
+		}
+	})
+
+	t.Run("encrypted or byte-range live playlist returns ErrLive", func(t *testing.T) {
+		base, _ := url.Parse("https://audio.invalid/live.m3u8")
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"encrypted live", "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXTINF:2.0,\nlive0.ts\n"},
+			{"byte-range live", "#EXTM3U\n#EXTINF:2.0,\n#EXT-X-BYTERANGE:100@0\nlive0.ts\n"},
+		} {
+			_, _, _, err := parsePlaylist(tc.body, base, variantKey{})
+			if !errors.Is(err, ErrLive) || !errors.Is(err, ErrNotSimple) {
+				t.Errorf("%s: parsePlaylist err = %v, want ErrLive (wrapping ErrNotSimple)", tc.name, err)
+			}
+		}
+	})
 }
 
 func BenchmarkParsePlaylist(b *testing.B) {

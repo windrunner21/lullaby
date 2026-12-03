@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -17,8 +16,9 @@ import (
 )
 
 const (
-	// frame is how much sound one Opus frame holds, the length Discord wants.
-	frame = 20 * time.Millisecond
+	// Frame is how much sound one Opus frame holds, the length Discord wants.
+	Frame = 20 * time.Millisecond
+	frame = Frame
 	// buffered is how many frames wait ready for Discord: 10 seconds.
 	buffered = 500
 )
@@ -30,8 +30,11 @@ type Stream struct {
 	stdin    io.WriteCloser
 	cancel   context.CancelFunc
 	frames   chan []byte
+	ready    chan struct{} // closed once the first frame is buffered
 	done     chan struct{}
+	base     time.Duration // initial playback offset when started mid-song (Seek)
 	played   atomic.Int64
+	gotFrame atomic.Bool
 	closed   atomic.Bool
 	promoted atomic.Bool
 	stderr   capped
@@ -55,13 +58,44 @@ type Stream struct {
 // while the song is being looked up. Close the stream when done with it, even
 // if it was never fed.
 func Start(ctx context.Context, ffmpeg string) (*Stream, error) {
-	return start(ctx, ffmpeg, []string{"-i", "pipe:0"})
+	return StartAt(ctx, ffmpeg, 0, 0)
+}
+
+// StartAt is Start trimming trim from the fed audio with output-side -ss while
+// Played counts forward from base (which differs from trim when an HLS playlist
+// skipped earlier segments before feeding).
+func StartAt(ctx context.Context, ffmpeg string, trim, base time.Duration) (*Stream, error) {
+	if trim < 0 {
+		trim = 0
+	}
+	if base < 0 {
+		base = 0
+	}
+	var outArgs []string
+	if trim > 0 {
+		// Output-side -ss works on non-seekable pipe:0 inputs across all containers.
+		outArgs = []string{"-ss", formatSeek(trim)}
+	}
+	return start(ctx, ffmpeg, startSpec{
+		input:     []string{"-i", "pipe:0"},
+		outArgs:   outArgs,
+		pipeStdin: true,
+		base:      base,
+	})
 }
 
 // Open starts ffmpeg reading an HLS playlist at src itself, the way SoundCloud
 // and live streams come: Fetch can't download those in pieces. It only follows
 // web addresses, so a playlist can't point ffmpeg at files on the machine.
 func Open(ctx context.Context, ffmpeg string, src Source) (*Stream, error) {
+	return OpenAt(ctx, ffmpeg, src, 0)
+}
+
+// OpenAt is Open starting playback at offset at within src.
+func OpenAt(ctx context.Context, ffmpeg string, src Source, at time.Duration) (*Stream, error) {
+	if at < 0 {
+		at = 0
+	}
 	// 30 s I/O inactivity timeout so a stalled live/encrypted HLS stream can't
 	// hold a voice connection indefinitely.
 	input := []string{"-rw_timeout", "30000000", "-protocol_whitelist", "http,https,tls,tcp,crypto"}
@@ -74,26 +108,50 @@ func Open(ctx context.Context, ffmpeg string, src Source) (*Stream, error) {
 	if headers.Len() > 0 {
 		input = append(input, "-headers", headers.String())
 	}
-	return start(ctx, ffmpeg, append(input, "-i", src.URL))
+	if at > 0 {
+		input = append(input, "-ss", formatSeek(at))
+	}
+	return start(ctx, ffmpeg, startSpec{
+		input: append(input, "-i", src.URL),
+		base:  at,
+	})
 }
 
-// start runs ffmpeg with the given input options, ready to hand out frames.
-// It reads stdin when the input is pipe:0. Opus that's already Opus is
-// encoded again too: Discord wants 20 ms frames, and other sites' Opus can
-// come in other lengths. It costs about 2% of one core on the Pi.
-func start(ctx context.Context, ffmpeg string, input []string) (*Stream, error) {
+type startSpec struct {
+	input     []string
+	outArgs   []string
+	pipeStdin bool
+	base      time.Duration
+}
+
+func formatSeek(d time.Duration) string {
+	return fmt.Sprintf("%.3f", d.Seconds())
+}
+
+// start runs ffmpeg with the given input and output options, ready to hand out
+// frames. Opus that's already Opus is encoded again too: Discord wants 20 ms
+// frames, and other sites' Opus can come in other lengths. It costs about 2% of
+// one core on the Pi.
+func start(ctx context.Context, ffmpeg string, spec startSpec) (*Stream, error) {
 	codec := []string{"-c:a", "libopus", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-frame_duration", "20"}
-	args := append([]string{"-hide_banner", "-loglevel", "error"}, input...)
+	args := append([]string{"-hide_banner", "-loglevel", "error"}, spec.input...)
+	args = append(args, spec.outArgs...)
 	args = append(append(args, "-map", "0:a:0"), codec...)
 	// Small pages hand each frame out as soon as it's encoded.
 	args = append(args, "-page_duration", "20000", "-f", "ogg", "pipe:1")
 
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Stream{cancel: cancel, frames: make(chan []byte, buffered), done: make(chan struct{})}
+	s := &Stream{
+		cancel: cancel,
+		frames: make(chan []byte, buffered),
+		ready:  make(chan struct{}),
+		done:   make(chan struct{}),
+		base:   spec.base,
+	}
 	s.cmd = exec.CommandContext(ctx, ffmpeg, args...)
 	s.cmd.Stderr = &s.stderr
 	s.cmd.WaitDelay = 2 * time.Second
-	if input[len(input)-1] == "pipe:0" {
+	if spec.pipeStdin {
 		stdin, err := s.cmd.StdinPipe()
 		if err != nil {
 			cancel()
@@ -226,6 +284,7 @@ loop:
 		}
 		select {
 		case s.frames <- p:
+			s.markReady()
 		case <-ctx.Done():
 			break loop
 		}
@@ -283,53 +342,34 @@ loop:
 // Every valid frame record (2 + maxOpusFrame = 16,386 B) fits inside our 64 KiB
 // bufio.Reader, so Peek avoids per-frame ReadFull calls and packs frames in
 // 32 KiB arenas.
-func (s *Stream) readCached(ctx context.Context, f *os.File, br *bufio.Reader, onCorrupt func()) {
+func (s *Stream) readCached(ctx context.Context, f *os.File, br *bufio.Reader, initialFrames int64, onCorrupt func()) {
 	defer close(s.done)
 	defer close(s.frames)
 	defer putBufioReader(br)
 	defer f.Close()
 
 	var arena frameArena
-	frames := 0
+	frames := initialFrames
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		raw, err := br.Peek(2)
+		n, eof, err := nextCachedHeader(br)
 		if err != nil {
 			if ctx.Err() == nil {
 				onCorrupt()
-				s.fail(fmt.Errorf("cache: %w", unexpected(err)))
+				s.fail(err)
 			}
 			return
 		}
-		n := int(binary.BigEndian.Uint16(raw[:2]))
-		if n == 0 {
-			_, _ = br.Discard(2)
-			// Explicit end-of-stream sentinel; nothing should follow it.
-			if frames == 0 {
-				if ctx.Err() == nil {
-					onCorrupt()
-					s.fail(errors.New("cache: empty song"))
-				}
-				return
-			}
-			if _, err := br.Peek(1); err != io.EOF {
-				if ctx.Err() == nil {
-					onCorrupt()
-					s.fail(errors.New("cache: trailing data after end"))
-				}
-			}
-			return
-		}
-		if n > maxOpusFrame {
-			if ctx.Err() == nil {
+		if eof {
+			if frames == 0 && ctx.Err() == nil {
 				onCorrupt()
-				s.fail(fmt.Errorf("cache: invalid frame size %d", n))
+				s.fail(errors.New("cache: empty song"))
 			}
 			return
 		}
-		raw, err = br.Peek(2 + n)
+		raw, err := br.Peek(2 + n)
 		if err != nil {
 			if ctx.Err() == nil {
 				onCorrupt()
@@ -343,9 +383,46 @@ func (s *Stream) readCached(ctx context.Context, f *os.File, br *bufio.Reader, o
 		frames++
 		select {
 		case s.frames <- frame:
+			s.markReady()
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func (s *Stream) markReady() {
+	if !s.gotFrame.Swap(true) && s.ready != nil {
+		close(s.ready)
+	}
+}
+
+// WaitReady waits until s has buffered its first Opus frame (without consuming
+// it), stopped, or ctx ended. It returns nil once ready with no recorded error,
+// s.Err() if s failed, io.EOF if s ended cleanly with zero frames, or ctx.Err()
+// if ctx ended first.
+func (s *Stream) WaitReady(ctx context.Context) error {
+	if err := s.Err(); err != nil {
+		return err
+	}
+	if s.gotFrame.Load() {
+		return nil
+	}
+	select {
+	case <-s.ready:
+		if err := s.Err(); err != nil {
+			return err
+		}
+		return nil
+	case <-s.done:
+		if err := s.Err(); err != nil {
+			return err
+		}
+		if s.gotFrame.Load() {
+			return nil
+		}
+		return io.EOF
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -406,7 +483,7 @@ func (s *Stream) onDrained() {
 
 // Played is how much of the song has gone to Discord, exact to the frame.
 func (s *Stream) Played() time.Duration {
-	return time.Duration(s.played.Load()) * frame
+	return s.base + time.Duration(s.played.Load())*frame
 }
 
 // Done is closed once ffmpeg has stopped and every frame it made is waiting

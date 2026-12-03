@@ -171,20 +171,22 @@ func (e *Engine) willHitCache(t *Track, query string) bool {
 	return false
 }
 
-// openCached opens song's encoded Opus frames straight from disk, if cached.
-func (e *Engine) openCached(ctx context.Context, song songs.Song, noCache bool) (*audio.Stream, bool) {
+// openCachedAt opens song's encoded Opus frames straight from disk starting at
+// offset at, if cached. wait bounds the initial scan; life bounds the returned
+// stream.
+func (e *Engine) openCachedAt(wait, life context.Context, song songs.Song, noCache bool, at time.Duration) (*audio.Stream, error) {
 	if e.songCache == nil || noCache {
-		return nil, false
+		return nil, audio.ErrNotCached
 	}
 	link := lookupLink(song)
 	if link == "" || redact.Link(link) != link {
-		return nil, false
+		return nil, audio.ErrNotCached
 	}
-	s, ok := e.songCache.OpenStream(ctx, e.cacheKey(link))
-	if ok {
+	s, err := e.songCache.OpenStreamAt(wait, life, e.cacheKey(link), at)
+	if err == nil {
 		e.logger().Debug("playing song from disk cache", slog.String("song", song.Title))
 	}
-	return s, ok
+	return s, err
 }
 
 // startRecord reserves song for asynchronous recording to the disk cache

@@ -569,3 +569,27 @@ func TestArtistName(t *testing.T) {
 		}
 	}
 }
+
+func TestYouTubeLiveDetection(t *testing.T) {
+	mk := func(details string) string {
+		return `{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"mimeType":"audio/mp4","bitrate":128000,"url":"https://audio.invalid/a"}]},"videoDetails":{` + details + `}}`
+	}
+	for _, tc := range []struct {
+		name    string
+		details string
+		live    bool
+	}{
+		{"active live", `"title":"Live","lengthSeconds":"0","isLive":true,"isLiveContent":true`, true},
+		{"isLiveContent with zero length", `"title":"Live","lengthSeconds":"0","isLiveContent":true`, true},
+		{"finished live VOD replay", `"title":"VOD","lengthSeconds":"300","isLiveContent":true`, false},
+	} {
+		yt, _ := newFakeAPI(t, mk(tc.details))
+		song, err := yt.Lookup(context.Background(), "aaaaaaaaaaa")
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if song.Audio.Live != tc.live {
+			t.Errorf("%s: Audio.Live = %v, want %v", tc.name, song.Audio.Live, tc.live)
+		}
+	}
+}

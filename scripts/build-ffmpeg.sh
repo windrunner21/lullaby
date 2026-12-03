@@ -115,7 +115,7 @@ asm=
 		--enable-decoder=aac,aac_latm,mp3,mp3float,opus,vorbis,flac,alac,ac3,eac3,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le \
 		--enable-parser=aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3 \
 		--enable-encoder=libopus --enable-muxer=ogg \
-		--enable-filter=abuffer,abuffersink,aformat,anull,aresample >"$work/configure.log" &&
+		--enable-filter=abuffer,abuffersink,aformat,anull,aresample,atrim >"$work/configure.log" &&
 	make -j"$jobs" ffmpeg >"$work/make.log" 2>&1)
 
 cp "$work/src/ffmpeg/ffmpeg" "$out"

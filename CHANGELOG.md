@@ -4,6 +4,20 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 
 ## [Unreleased]
 
+## [v0.5.0] — 2026-12-03
+
+*Seeking within the playing song and exported pause/idle limits.*
+
+### Added
+
+- `Engine.Seek(guildID, track, at)` to jump within or restart (`at == 0`) the playing track (truncated to 20 ms frames) while keeping the same `*Track` and `queue[0]`'s prepared stream intact, preserving paused state (resetting `MaxPause`), updating `Track.Played()` immediately, and firing no `Started`/`Ended` events; switches synchronously from `SongCache` or opens the replacement in the background while the current stream keeps playing (skipping earlier HLS segments, persisting reactively refreshed links, dropping in-progress cache recordings on swap, and keeping playback undisturbed if a background seek fails), with `ErrNotPlaying`, `ErrCantSeek`, and `songs.Audio.Live`.
+- Export `MaxPause` (`10 * time.Minute`) and `IdleFor` (`2 * time.Minute`) so callers can read the pause and idle leave limits directly.
+- Include `atrim` in `scripts/build-ffmpeg.sh` so lean ffmpeg builds support `-ss` seeking (rebuild lean binaries with `make ffmpeg` after upgrading).
+
+### Changed
+
+- `Engine.Skip` returns `false` if the playing track is already ending or has just handed over to the next song, and `Engine.Pause` returns `false` on an ending track, preventing duplicate skips or pauses in the 20 ms window before the next voice tick.
+
 ## [v0.4.0] — 2026-12-02
 
 *disgo v0.20, optional disk cache, mid-song link refresh, and leaner audio.*
@@ -105,7 +119,8 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 - Private-network guard (`netguard`), size limits on playlists, pieces, and yt-dlp output, and link token redaction in logs and errors.
 - Example bot (`examples/bot`), Lavalink benchmark harness (`cmd/voicebench`), and CI on Go 1.26 and stable.
 
-[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.5.0...HEAD
+[v0.5.0]: https://github.com/windrunner21/lullaby/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/windrunner21/lullaby/compare/v0.3.2...v0.4.0
 [v0.3.2]: https://github.com/windrunner21/lullaby/compare/v0.3.1...v0.3.2
 [v0.3.1]: https://github.com/windrunner21/lullaby/compare/v0.3.0...v0.3.1

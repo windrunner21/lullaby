@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -40,6 +41,9 @@ var (
 	// ErrNotSimple is returned by FetchHLS for playlists it leaves to ffmpeg:
 	// live ones, encrypted ones, and ones made of byte ranges.
 	ErrNotSimple = errors.New("not a finished, plain playlist")
+	// ErrLive is returned by FetchHLS for live playlists (no #EXT-X-ENDLIST).
+	// It wraps ErrNotSimple so callers checking ErrNotSimple keep working.
+	ErrLive = fmt.Errorf("%w: live", ErrNotSimple)
 	// ErrTooBig is returned for a playlist or piece far bigger than any
 	// song's, which isn't left to ffmpeg either.
 	ErrTooBig = errors.New("too big for a song")
@@ -54,20 +58,34 @@ var (
 // playlist is read with ctx; the pieces download with life until they finish,
 // life is done, or the reader is closed.
 func FetchHLS(ctx, life context.Context, client *http.Client, src Source) (io.ReadCloser, Source, error) {
+	rc, eff, _, err := FetchHLSAt(ctx, life, client, src, 0)
+	return rc, eff, err
+}
+
+// FetchHLSAt is FetchHLS starting at offset at within the playlist: when at > 0
+// and #EXTINF durations are present, it skips whole segments ending before at
+// (keeping the governing #EXT-X-MAP init segment) and returns the intra-segment
+// remainder for ffmpeg to trim. If at lands at or past the playlist's total
+// duration, it returns ErrPastEnd.
+func FetchHLSAt(ctx, life context.Context, client *http.Client, src Source, at time.Duration) (io.ReadCloser, Source, time.Duration, error) {
+	if at < 0 {
+		at = 0
+	}
 	refreshes := 0
 	pl, err := hlsPieces(ctx, client, src, variantKey{})
 	if err != nil && expired(err) && src.Refresh != nil {
 		refreshes++
 		fresh, rerr := src.Refresh(ctx)
 		if rerr != nil {
-			return nil, src, fmt.Errorf("refresh link: %w", rerr)
+			return nil, src, 0, fmt.Errorf("refresh link: %w", rerr)
 		}
 		if !fresh.Playlist && fresh.URL != "" {
 			// Before any bytes have been delivered, a refresh to progressive
-			// audio can be downloaded directly with Fetch.
+			// audio can be downloaded directly with Fetch (from byte 0, so
+			// ffmpeg trims the full at offset).
 			fresh.Refresh = src.Refresh
 			fresh.Ahead = src.Ahead
-			return fetchWithBudget(life, client, fresh, refreshes), fresh, nil
+			return fetchWithBudget(life, client, fresh, refreshes), fresh, at, nil
 		}
 		if fresh.Playlist && fresh.URL != "" && (fresh.URL != src.URL || !equalHeader(fresh.Header, src.Header)) {
 			fresh.Refresh = src.Refresh
@@ -77,13 +95,51 @@ func FetchHLS(ctx, life context.Context, client *http.Client, src Source) (io.Re
 		}
 	}
 	if err != nil {
-		return nil, src, err
+		return nil, src, 0, err
+	}
+	initIdx, startIdx, rem := -1, 0, at
+	if at > 0 {
+		var pastEnd bool
+		initIdx, startIdx, rem, pastEnd = skipHLS(pl, at)
+		if pastEnd {
+			return nil, src, 0, ErrPastEnd
+		}
 	}
 	f, life := newFetcher(life, src.Ahead)
 	go func() {
-		f.end(getPieces(life, client, src, pl, refreshes, func(s []byte) error { return f.writeSlab(s, nil) }))
+		f.end(getPieces(life, client, src, pl, initIdx, startIdx, refreshes, func(s []byte) error { return f.writeSlab(s, nil) }))
 	}()
-	return f, src, nil
+	return f, src, rem, nil
+}
+
+// skipHLS locates the piece in pl containing offset at using #EXTINF durations.
+// If durations are absent, incomplete, or malformed, it falls back to starting
+// at piece 0 with the full offset as remainder.
+func skipHLS(pl playlistInfo, at time.Duration) (initIdx, startIdx int, rem time.Duration, pastEnd bool) {
+	if pl.incompleteDur || len(pl.durations) == 0 || len(pl.durations) != len(pl.pieces)-len(pl.maps) {
+		return -1, 0, at, false
+	}
+	m, d := 0, 0
+	lastMap := -1
+	var elapsed time.Duration
+	for i := range pl.pieces {
+		if m < len(pl.maps) && pl.maps[m].index == i {
+			lastMap = i
+			m++
+			continue
+		}
+		sec, err := strconv.ParseFloat(pl.durations[d], 64)
+		if err != nil || sec < 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
+			return -1, 0, at, false
+		}
+		segDur := time.Duration(sec * float64(time.Second))
+		d++
+		if elapsed+segDur > at {
+			return lastMap, i, at - elapsed, false
+		}
+		elapsed += segDur
+	}
+	return -1, 0, 0, true
 }
 
 // variantKey identifies a chosen master-playlist rendition across refreshes
@@ -131,6 +187,7 @@ type playlistInfo struct {
 	variant        variantKey
 	targetDuration string
 	durations      []string
+	incompleteDur  bool // true if any media segment lacked a preceding #EXTINF
 }
 
 // hlsPieces reads the playlist at src, following a playlist of playlists to
@@ -202,7 +259,7 @@ func parsePlaylist(text string, base *url.URL, wantVariant variantKey) (pl playl
 	// A playlist left to ffmpeg is still read to the end, so the limits hold
 	// for it too.
 	var notSimple error
-	finished, isMaster, expectVariant := false, false, false
+	finished, isMaster, expectVariant, sawExtinf := false, false, false, false
 	var curStreamInf string
 	var firstVariant, matchedVariant string
 	var firstKey, matchedKey variantKey
@@ -226,6 +283,7 @@ func parsePlaylist(text string, base *url.URL, wantVariant variantKey) (pl playl
 		case strings.HasPrefix(line, "#EXTINF:"):
 			dur, _, _ := strings.Cut(strings.TrimPrefix(line, "#EXTINF:"), ",")
 			pl.durations = append(pl.durations, strings.TrimSpace(dur))
+			sawExtinf = true
 		case strings.HasPrefix(line, "#EXT-X-BYTERANGE"):
 			notSimple = cmp.Or(notSimple, fmt.Errorf("hls: %w: byte ranges", ErrNotSimple))
 		case strings.HasPrefix(line, "#EXT-X-KEY") && !strings.Contains(line, "METHOD=NONE"):
@@ -264,6 +322,10 @@ func parsePlaylist(text string, base *url.URL, wantVariant variantKey) (pl playl
 				}
 			}
 		default:
+			if !sawExtinf {
+				pl.incompleteDur = true
+			}
+			sawExtinf = false
 			if _, err := add(line); err != nil {
 				return playlistInfo{}, "", variantKey{}, err
 			}
@@ -281,10 +343,10 @@ func parsePlaylist(text string, base *url.URL, wantVariant variantKey) (pl playl
 		}
 	}
 	switch {
+	case !finished:
+		return playlistInfo{}, "", variantKey{}, fmt.Errorf("hls: %w", ErrLive)
 	case notSimple != nil:
 		return playlistInfo{}, "", variantKey{}, notSimple
-	case !finished:
-		return playlistInfo{}, "", variantKey{}, fmt.Errorf("hls: %w: live", ErrNotSimple)
 	case len(pl.pieces) == 0:
 		return playlistInfo{}, "", variantKey{}, errors.New("hls: an empty playlist")
 	}
@@ -365,11 +427,12 @@ func attribute(line, name string) (string, bool) {
 	return value, ok
 }
 
-// getPieces downloads pl's pieces, piecesAhead at a time, directly into pooled
-// slabs and moves them to writeSlab in order without copying. When a piece
-// fails because its signed link expired and src.Refresh is set, it fetches a
-// fresh playlist and continues from the same piece.
-func getPieces(ctx context.Context, client *http.Client, src Source, pl playlistInfo, refreshes int, writeSlab func([]byte) error) error {
+// getPieces downloads pl's pieces from startIdx (preceded by initIdx when
+// >= 0), piecesAhead at a time, directly into pooled slabs and moves them to
+// writeSlab in order without copying. When a piece fails because its signed
+// link expired and src.Refresh is set, it fetches a fresh playlist and
+// continues from the same piece.
+func getPieces(ctx context.Context, client *http.Client, src Source, pl playlistInfo, initIdx, startIdx, refreshes int, writeSlab func([]byte) error) error {
 	type got struct {
 		parts [][]byte
 		err   error
@@ -379,55 +442,93 @@ func getPieces(ctx context.Context, client *http.Client, src Source, pl playlist
 			slabs.Put((*[chunk]byte)(p[:chunk]))
 		}
 	}
+	hasInit := startIdx > 0 && initIdx >= 0
+	total := len(pl.pieces) - startIdx
+	if hasInit {
+		total++
+	}
+	pieceAt := func(k int) int {
+		if hasInit {
+			if k == 0 {
+				return initIdx
+			}
+			return startIdx + k - 1
+		}
+		return startIdx + k
+	}
 	var batchCtx context.Context
 	var cancelBatch context.CancelFunc
 	orig := parseOrigin(src.URL)
 	safeHeader := stripSensitiveHeaders(src.Header)
-	// Piece i's answer comes in results[i%piecesAhead], which is free again
-	// once piece i-piecesAhead is written.
+	// Step k's answer comes in results[k%piecesAhead], which is free again
+	// once step k-piecesAhead is written.
 	results := make([]chan got, piecesAhead)
-	start := func(i int) {
-		answer := make(chan got, 1)
-		results[i%piecesAhead] = answer
-		link, header, safe, o, bctx := pl.pieces[i], src.Header, safeHeader, orig, batchCtx
+	// drainAbandoned releases slabs from any unconsumed lookahead results before
+	// replacing or tearing down a batch so pooled 64 KiB slabs aren't abandoned to GC.
+	drainAbandoned := func() {
+		for idx, ch := range results {
+			if ch == nil {
+				continue
+			}
+			select {
+			case r := <-ch:
+				releaseParts(r.parts)
+			default:
+			}
+			results[idx] = nil
+		}
+	}
+	start := func(k int) {
+		// Unbuffered handoff so a worker blocked on send observes bctx.Done()
+		// and releases its slabs immediately instead of parking them in a
+		// discarded buffered channel.
+		answer := make(chan got)
+		results[k%piecesAhead] = answer
+		link, header, safe, o, bctx := pl.pieces[pieceAt(k)], src.Header, safeHeader, orig, batchCtx
 		go func() {
 			parts, err := getWholeSlabs(bctx, client, o, header, safe, link, maxPiece)
 			if err == nil && bctx.Err() != nil {
 				releaseParts(parts)
-				answer <- got{nil, bctx.Err()}
 				return
 			}
-			answer <- got{parts, err}
+			select {
+			case answer <- got{parts, err}:
+			case <-bctx.Done():
+				releaseParts(parts)
+			}
 		}()
 	}
 	startBatch := func(from int) {
 		if cancelBatch != nil {
 			cancelBatch()
+			drainAbandoned()
 		}
 		batchCtx, cancelBatch = context.WithCancel(ctx)
-		for j := from; j < min(from+piecesAhead, len(pl.pieces)); j++ {
+		for j := from; j < min(from+piecesAhead, total); j++ {
 			start(j)
 		}
 	}
 	defer func() {
 		if cancelBatch != nil {
 			cancelBatch()
+			drainAbandoned()
 		}
 	}()
 
 	startBatch(0)
 	refreshedAt := -1
-	for i := 0; i < len(pl.pieces); {
+	for k := 0; k < total; {
 		var r got
 		select {
-		case r = <-results[i%piecesAhead]:
+		case r = <-results[k%piecesAhead]:
+			results[k%piecesAhead] = nil
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		if r.err != nil {
 			releaseParts(r.parts)
-			if expired(r.err) && src.Refresh != nil && refreshes < maxRefreshes && refreshedAt != i {
-				refreshedAt = i
+			if expired(r.err) && src.Refresh != nil && refreshes < maxRefreshes && refreshedAt != k {
+				refreshedAt = k
 				refreshes++
 				cancelBatch()
 				fresh, err := src.Refresh(ctx)
@@ -444,28 +545,29 @@ func getPieces(ctx context.Context, client *http.Client, src Source, pl playlist
 				if !samePlaylist(pl, freshPL) {
 					return fmt.Errorf("hls: %w: refreshed playlist changed", errChanged)
 				}
-				if freshPL.pieces[i] == pl.pieces[i] && equalHeader(fresh.Header, src.Header) {
+				pi := pieceAt(k)
+				if freshPL.pieces[pi] == pl.pieces[pi] && equalHeader(fresh.Header, src.Header) {
 					return r.err
 				}
 				fresh.Refresh = src.Refresh
 				src, pl = fresh, freshPL
 				orig = parseOrigin(src.URL)
 				safeHeader = stripSensitiveHeaders(src.Header)
-				startBatch(i)
+				startBatch(k)
 				continue
 			}
 			return r.err
 		}
-		for k, part := range r.parts {
+		for j, part := range r.parts {
 			if err := writeSlab(part); err != nil {
-				releaseParts(r.parts[k+1:])
+				releaseParts(r.parts[j+1:])
 				return err
 			}
 		}
-		if next := i + piecesAhead; next < len(pl.pieces) {
+		if next := k + piecesAhead; next < total {
 			start(next)
 		}
-		i++
+		k++
 	}
 	return nil
 }

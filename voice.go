@@ -77,12 +77,15 @@ func (e *Engine) stopAll() {
 }
 
 // leaveIfIdle leaves when nothing has played, or the song has been paused,
-// for a while.
+// for a while. It checks idleUntil so a stale AfterFunc callback that raced
+// with Reset(MaxPause) or Stop can't disconnect an active or freshly sought player.
 func (e *Engine) leaveIfIdle(guildID snowflake.ID, p *player) {
 	if e.over() {
 		return // stopAll sees to it, without telling anyone
 	}
-	if left := e.take(guildID, func(q *player) bool { return q == p && (q.playing == nil || q.paused) }); left != nil {
+	if left := e.take(guildID, func(q *player) bool {
+		return q == p && (q.playing == nil || q.paused) && !q.idleUntil.IsZero() && !time.Now().Before(q.idleUntil)
+	}); left != nil {
 		e.events.Left(guildID, left.playing)
 	}
 }
@@ -97,18 +100,23 @@ func (e *Engine) take(guildID snowflake.ID, want func(*player) bool) *player {
 		return nil
 	}
 	delete(e.players, guildID)
-	if p.idle != nil {
-		p.idle.Stop()
-	}
+	p.stopIdleLocked()
 	var stopPreps []context.CancelFunc
 	var streams []*audio.Stream
 	stopTrack := func(t *Track) {
 		if t == nil {
 			return
 		}
+		t.ending = true
+		t.seeking = false
 		if t.stopPrep != nil {
 			stopPreps = append(stopPreps, t.stopPrep)
 			t.stopPrep = nil
+		}
+		if t.stopSeek != nil {
+			stopPreps = append(stopPreps, t.stopSeek)
+			t.stopSeek = nil
+			t.seekGen++
 		}
 		if s := t.detachStreamLocked(); s != nil {
 			streams = append(streams, s)
@@ -215,6 +223,7 @@ func (e *Engine) join(ctx context.Context, guildID, channelID snowflake.ID, idle
 			closed: func() { go e.senderClosed(guildID, p) },
 		}
 		conn.SetOpusFrameProvider(p.frames)
+		p.idleUntil = time.Now().Add(idle)
 		p.idle = time.AfterFunc(idle, func() { e.leaveIfIdle(guildID, p) })
 	}
 	p.joinErr = err

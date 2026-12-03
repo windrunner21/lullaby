@@ -108,6 +108,8 @@ func (y *YTDLP) Lookup(ctx context.Context, link string) (songs.Song, error) {
 		Artist     string            `json:"artist"`
 		Uploader   string            `json:"uploader"`
 		Duration   float64           `json:"duration"`
+		IsLive     bool              `json:"is_live"`
+		LiveStatus string            `json:"live_status"`
 		Thumbnail  string            `json:"thumbnail"`
 		URL        string            `json:"url"`
 		Protocol   string            `json:"protocol"`
@@ -140,6 +142,7 @@ func (y *YTDLP) Lookup(ctx context.Context, link string) (songs.Song, error) {
 			Header:   http.Header{},
 			Size:     v.Filesize,
 			Playlist: playlist,
+			Live:     v.IsLive || v.LiveStatus == "is_live",
 		},
 	}
 	if v.Extractor == "Youtube" {

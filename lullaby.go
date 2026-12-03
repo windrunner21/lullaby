@@ -34,17 +34,20 @@ import (
 )
 
 const (
-	// idleFor is how long the player stays in voice once the music stops.
-	idleFor = 2 * time.Minute
+	// IdleFor is how long the player stays in voice once the music stops.
+	IdleFor = 2 * time.Minute
 	// earlyFor is how long the player stays after joining early, while
 	// someone typed, if no song comes.
 	earlyFor = 30 * time.Second
-	// maxPause is how long a song may stay paused before the player leaves.
-	maxPause = 10 * time.Minute
+	// MaxPause is how long a song may stay paused before the player leaves.
+	MaxPause = 10 * time.Minute
 	// joinTimeout is how long joining a voice channel may take.
 	joinTimeout = 10 * time.Second
 	// leaveTimeout is how long leaving may take.
 	leaveTimeout = 5 * time.Second
+	// seekTimeout bounds an asynchronous Seek lookup, playlist fetch, or
+	// first-frame wait so a stalled network can't wedge playback.
+	seekTimeout = 30 * time.Second
 	// MaxSuggestions is how many songs Suggest suggests at most.
 	MaxSuggestions = 10
 	// suggestedFor is how long suggestions are remembered.
@@ -111,6 +114,12 @@ var (
 	// ErrNoRadio is returned by Radio for a song without a YouTube video,
 	// like SoundCloud's, which YouTube Music has no radio for.
 	ErrNoRadio = errors.New("no radio for this song")
+	// ErrNotPlaying is returned by Seek when the given track isn't the song
+	// playing in the server.
+	ErrNotPlaying = errors.New("not playing")
+	// ErrCantSeek is returned by Seek for a position outside the song or a
+	// live stream that can't be sought.
+	ErrCantSeek = errors.New("can't seek in this song")
 )
 
 // Config is what an Engine works with. Voice and DAVE are needed; the rest
@@ -268,12 +277,16 @@ type Track struct {
 	autoplay    bool   // Request.Autoplay's, which never changes
 	refreshLink string // authorized lookup link kept in memory for refresh
 	// The rest is guarded by e.mu.
-	noCache bool // private or account-only audio; never cached on disk
-	song    songs.Song
-	stream  *audio.Stream // started once it plays, or is next in line; cleared once over
-	played  time.Duration // final played duration snapshotted when stream is detached
-	skipped snowflake.ID  // who skipped it, if anyone
-	asked   time.Time
+	noCache    bool // private or account-only audio; never cached on disk
+	live       bool // live stream that can't be sought
+	ending     bool // Skip or Stop is ending this track; Seek and Pause must reject it
+	seeking    bool // an async Seek is opening a replacement stream while stream keeps playing
+	seekTarget time.Duration
+	song       songs.Song
+	stream     *audio.Stream // started once it plays, or is next in line; cleared once over
+	played     time.Duration // final played duration once detached
+	skipped    snowflake.ID  // who skipped it, if anyone
+	asked      time.Time
 	// cover is its cover, found while the song starts, or nil for the
 	// song's own.
 	cover func() string
@@ -282,6 +295,10 @@ type Track struct {
 	preparing chan struct{}
 	// stopPrep cancels an in-flight getReady for this track, if any (guarded by e.mu).
 	stopPrep context.CancelFunc
+	// seekGen increments on each Seek (or end) so stale seeks discard their
+	// streams; stopSeek cancels an in-flight seek.
+	seekGen  uint64
+	stopSeek context.CancelFunc
 }
 
 // Song is the song: its title, artist, length, link and its own cover. It's
@@ -299,15 +316,23 @@ func (t *Track) Autoplay() bool { return t.autoplay }
 // owned is a copy of song that doesn't share its header map, for callers
 // that may change what they're given.
 func owned(song songs.Song) songs.Song {
-	song.Audio.Header = song.Audio.Header.Clone()
+	song.Audio = ownedAudio(song.Audio)
 	return song
+}
+
+func ownedAudio(a songs.Audio) songs.Audio {
+	a.Header = a.Header.Clone()
+	return a
 }
 
 // Played is how much of the song has played, exact to the frame.
 func (t *Track) Played() time.Duration {
 	t.e.mu.Lock()
-	stream, played := t.stream, t.played
+	stream, played, seeking, target := t.stream, t.played, t.seeking, t.seekTarget
 	t.e.mu.Unlock()
+	if seeking {
+		return target
+	}
 	if stream == nil {
 		return played
 	}
@@ -354,6 +379,7 @@ type player struct {
 	queue     []*Track      // queue[0] plays next; its stream starts early, so it plays without a gap
 	paused    bool
 	idle      *time.Timer // leaves once nothing has played for a while
+	idleUntil time.Time   // earliest deadline for leaveIfIdle; guards against stale AfterFunc callbacks
 	// advancing is true while an advance is at work, and again when another
 	// was asked for meanwhile.
 	advancing, again bool
@@ -369,7 +395,24 @@ func (p *player) playLocked(t *Track, started func()) {
 	p.playing, p.paused = t, false
 	p.frames.pause(false)
 	p.frames.play(t.stream, started)
-	p.idle.Stop()
+	p.stopIdleLocked()
+}
+
+// resetIdleLocked schedules the idle leave deadline d from now. e.mu must be held.
+func (p *player) resetIdleLocked(d time.Duration) {
+	p.idleUntil = time.Now().Add(d)
+	if p.idle != nil {
+		p.idle.Reset(d)
+	}
+}
+
+// stopIdleLocked clears the idle leave deadline so even an AfterFunc callback
+// already waiting for e.mu won't disconnect the player. e.mu must be held.
+func (p *player) stopIdleLocked() {
+	p.idleUntil = time.Time{}
+	if p.idle != nil {
+		p.idle.Stop()
+	}
 }
 
 // queueChangedLocked wakes an advance waiting for the song next in line.
@@ -741,17 +784,170 @@ func (e *Engine) Pause(guildID snowflake.ID, t *Track) (paused, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	p, ok := e.players[guildID]
-	if !ok || p.playing == nil || p.playing != t {
+	if !ok || p.playing == nil || p.playing != t || t.ending {
 		return false, false
 	}
 	p.paused = !p.paused
 	p.frames.pause(p.paused)
 	if p.paused {
-		p.idle.Reset(maxPause)
+		p.resetIdleLocked(MaxPause)
 	} else {
-		p.idle.Stop()
+		p.stopIdleLocked()
 	}
 	return p.paused, true
+}
+
+// playingTrackLocked reports whether t is still the active, non-ending track
+// in guildID's player p while the engine is alive. e.mu must be held.
+func (e *Engine) playingTrackLocked(guildID snowflake.ID, p *player, t *Track) bool {
+	return e.players[guildID] == p && p.playing == t && !t.ending && e.lifeLocked().Err() == nil
+}
+
+// seekCurrentLocked reports whether t is still playing in p at seek generation
+// gen while the engine is alive. e.mu must be held.
+func (e *Engine) seekCurrentLocked(guildID snowflake.ID, p *player, t *Track, gen uint64) bool {
+	return e.playingTrackLocked(guildID, p, t) && t.seekGen == gen
+}
+
+// Seek moves the song playing in a server to at (truncated to a 20 ms frame;
+// 0 starts it over), keeping the same Track and the next song's prepared
+// stream intact, without sending Started or Ended. Like Pause, it only moves t
+// while t is playing now, returning ErrNotPlaying otherwise, and ErrCantSeek
+// for a negative position, a position at or past the song's length, an
+// unknown-length stream sought past 0, or a live stream. A paused song stays
+// paused at at (with its pause timeout reset), and Played counts from at
+// immediately. From the disk cache it switches before returning; otherwise the
+// current stream keeps playing while the replacement opens in the background
+// (dropping any in-progress disk cache recording on swap, and keeping playback
+// intact with Played restored if the background seek fails).
+func (e *Engine) Seek(guildID snowflake.ID, t *Track, at time.Duration) error {
+	if t == nil {
+		return ErrNotPlaying
+	}
+	e.mu.Lock()
+	life := e.lifeLocked()
+	p, ok := e.players[guildID]
+	if life.Err() != nil || !ok || p.playing != t || t.ending || p.conn == nil {
+		e.mu.Unlock()
+		return ErrNotPlaying
+	}
+	if at < 0 || t.live || t.song.Audio.Live || (at > 0 && t.song.Length <= 0) || (t.song.Length > 0 && at >= t.song.Length) {
+		e.mu.Unlock()
+		return ErrCantSeek
+	}
+	at = at.Truncate(audio.Frame)
+	if t.stream == nil || p.frames.current() != opus(t.stream) {
+		// frames.runOut already moved on to the next song a moment before moved ran.
+		e.mu.Unlock()
+		return ErrNotPlaying
+	}
+	prevStop := t.stopSeek
+	t.stopSeek = nil
+	t.seeking = false
+	t.seekGen++
+	gen := t.seekGen
+	song, noCache, refreshLink := t.song, t.noCache, t.refreshLink
+	tryCache := e.songCache != nil && !noCache
+	seekCtx, cancel := context.WithTimeout(life, seekTimeout)
+	t.stopSeek = cancel
+	if p.paused {
+		// Extend the pause deadline under the initial lock so an expired
+		// leaveIfIdle callback can't disconnect during a synchronous cache scan.
+		p.resetIdleLocked(MaxPause)
+	}
+	if !tryCache {
+		t.seeking = true
+		t.seekTarget = at
+	}
+	e.mu.Unlock()
+
+	if prevStop != nil {
+		prevStop()
+	}
+
+	if tryCache {
+		// Open outside e.mu so Cache.mu disk work can't block other guilds or
+		// frames.moved; the current stream keeps playing until the first cached
+		// frame is verified and swapped in.
+		cached, cerr := e.openCachedAt(seekCtx, life, song, false, at)
+		if cerr == nil {
+			if werr := cached.WaitReady(seekCtx); werr != nil {
+				cached.Close()
+				cached = nil
+				cerr = werr
+			}
+		}
+		switch {
+		case cerr == nil:
+			cancel()
+			e.mu.Lock()
+			if !e.seekCurrentLocked(guildID, p, t, gen) {
+				stillPlaying := e.playingTrackLocked(guildID, p, t)
+				e.mu.Unlock()
+				cached.Close()
+				if !stillPlaying {
+					return ErrNotPlaying
+				}
+				return nil // superseded by a newer Seek on the same track
+			}
+			t.stopSeek = nil
+			curStream := t.stream
+			if curStream == nil || !p.frames.replace(curStream, cached) {
+				e.mu.Unlock()
+				cached.Close()
+				return ErrNotPlaying
+			}
+			t.stream = cached
+			t.seeking = false
+			e.mu.Unlock()
+			curStream.Close()
+			return nil
+		case errors.Is(cerr, audio.ErrPastEnd):
+			cancel()
+			e.mu.Lock()
+			if e.seekCurrentLocked(guildID, p, t, gen) {
+				t.stopSeek = nil
+			}
+			e.mu.Unlock()
+			return ErrCantSeek
+		}
+		// Cache miss, evicted, corrupt, or timed out: fall back to async network
+		// seek if this seek is still current and still has budget.
+		e.mu.Lock()
+		if !e.seekCurrentLocked(guildID, p, t, gen) {
+			stillPlaying := e.playingTrackLocked(guildID, p, t)
+			e.mu.Unlock()
+			cancel()
+			if !stillPlaying {
+				return ErrNotPlaying
+			}
+			return nil
+		}
+		if err := seekCtx.Err(); err != nil {
+			t.stopSeek = nil
+			e.mu.Unlock()
+			cancel()
+			return err
+		}
+		t.seeking = true
+		t.seekTarget = at
+		e.mu.Unlock()
+	}
+
+	go e.finishSeek(seekJob{
+		ctx:         seekCtx,
+		life:        life,
+		cancel:      cancel,
+		guildID:     guildID,
+		p:           p,
+		t:           t,
+		gen:         gen,
+		song:        song,
+		noCache:     noCache,
+		refreshLink: refreshLink,
+		at:          at,
+	})
+	return nil
 }
 
 // Skip ends the song playing in a server, and the next one takes over. It
@@ -759,15 +955,27 @@ func (e *Engine) Pause(guildID snowflake.ID, t *Track) (paused, ok bool) {
 func (e *Engine) Skip(guildID, by snowflake.ID) bool {
 	e.mu.Lock()
 	p, ok := e.players[guildID]
-	if !ok || p.playing == nil {
+	if !ok || p.playing == nil || p.playing.ending || p.playing.stream == nil || p.frames.current() != opus(p.playing.stream) {
 		e.mu.Unlock()
 		return false
 	}
-	p.playing.skipped = by
-	stream := p.playing.stream
-	p.paused = false
-	p.frames.pause(false)
+	old := p.playing
+	old.ending = true
+	old.skipped = by
+	old.seeking = false
+	old.seekGen++
+	stopSeek := old.stopSeek
+	old.stopSeek = nil
+	stream := old.stream
+	if p.paused {
+		p.paused = false
+		p.frames.pause(false)
+		p.stopIdleLocked()
+	}
 	e.mu.Unlock()
+	if stopSeek != nil {
+		stopSeek()
+	}
 	// Closed, the song runs out at once, and the next takes over as if it ended.
 	stream.Close()
 	return true
