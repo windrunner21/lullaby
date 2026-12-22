@@ -1,9 +1,6 @@
 package lullaby
 
 import (
-	"bytes"
-	"log/slog"
-	"slices"
 	"testing"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -18,26 +15,6 @@ func (c *fakeConn) SendMLSKeyPackage([]byte) error        { return nil }
 func (c *fakeConn) SendMLSCommitWelcome([]byte) error     { return nil }
 func (c *fakeConn) SendReadyForTransition(uint16) error   { return nil }
 func (c *fakeConn) SendInvalidCommitWelcome(uint16) error { return nil }
-
-func TestBigFramesFit(t *testing.T) {
-	d := NewDAVE()
-	conn := &fakeConn{guild: 1}
-	s := d.Create(slog.Default(), "1561439000512831680", conn)
-	defer d.forget(1, conn)
-
-	// At 128 kbit/s, a 20 ms frame can be over 600 bytes. disgo v0.20.0 makes
-	// room for it like this: still 512 long, with the capacity grown.
-	frame := bytes.Repeat([]byte{0xfc}, 650)
-	buf := slices.Grow(make([]byte, 512), s.MaxEncryptedFrameSize(len(frame)))
-	n, err := s.Encrypt(1, frame, buf)
-	if err != nil {
-		t.Fatalf("a 650-byte frame: %v", err)
-	}
-	// Before encryption starts, frames go through as they are.
-	if !bytes.Equal(buf[:n], frame) {
-		t.Errorf("got %d bytes back, want the 650-byte frame", n)
-	}
-}
 
 func TestDAVE(t *testing.T) {
 	d := NewDAVE()

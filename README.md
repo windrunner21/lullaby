@@ -44,7 +44,7 @@ On a Raspberry Pi 5, against Lavalink 4.2.2 with youtube-source's newest build, 
 go get github.com/windrunner21/lullaby
 ```
 
-You need Go 1.26 or newer, disgo v0.20.0, and [ffmpeg](https://ffmpeg.org), which encodes every song to Opus: `sudo apt install ffmpeg`, or `brew install ffmpeg`.
+You need Go 1.26 or newer, disgo v0.21.0, and [ffmpeg](https://ffmpeg.org), which encodes every song to Opus: `sudo apt install ffmpeg`, or `brew install ffmpeg`.
 
 The backup is optional: [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation), with [Bun](https://bun.sh) up to 1.3.14 to run YouTube's JavaScript, since yt-dlp doesn't support newer Bun yet (`curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14"`). Without them, everything plays but other sites' links, with no backup.
 

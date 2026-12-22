@@ -4,6 +4,14 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 
 ## [Unreleased]
 
+## [v0.5.1] — 2026-12-22
+
+*disgo v0.21.0 and no more encrypt buffer workaround.*
+
+### Changed
+
+- Require disgo `v0.21.0` (which includes upstream `disgo#675` fixing the UDP encrypt/decrypt buffer slice length bug) and remove the temporary `roomy` DAVE wrapper in `dave.go`.
+
 ## [v0.5.0] — 2026-12-03
 
 *Seeking within the playing song and exported pause/idle limits.*
@@ -119,7 +127,8 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 - Private-network guard (`netguard`), size limits on playlists, pieces, and yt-dlp output, and link token redaction in logs and errors.
 - Example bot (`examples/bot`), Lavalink benchmark harness (`cmd/voicebench`), and CI on Go 1.26 and stable.
 
-[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.5.1...HEAD
+[v0.5.1]: https://github.com/windrunner21/lullaby/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/windrunner21/lullaby/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/windrunner21/lullaby/compare/v0.3.2...v0.4.0
 [v0.3.2]: https://github.com/windrunner21/lullaby/compare/v0.3.1...v0.3.2

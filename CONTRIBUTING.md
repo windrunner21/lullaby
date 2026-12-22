@@ -82,12 +82,10 @@ Comments are short, plain sentences that say why, not what. Match the code aroun
   - **`--enable-pthreads`**: `--disable-autodetect`, which keeps the build machine's libraries out, also turns threads off, and ffmpeg's command line isn't built without them.
   - **OpenSSL for https**, because ffmpeg with it trusts the system's certificates by itself, from `/etc/ssl` (`--openssldir=/etc/ssl`) or `SSL_CERT_FILE` and `SSL_CERT_DIR`. ffmpeg 9 checks certificates by default, and with mbedtls, the first choice for its size, it trusts none until it's given `-ca_file`, which it doesn't pass on to an HLS playlist's pieces, so they'd fail. OpenSSL 3 is Apache-licensed, so the build has `--enable-version3`, making it LGPL 3.
   - **Pinned sources**: each version has its checksum in the script, from a tarball whose signature checked out, ffmpeg's with FFmpeg's release key and OpenSSL's with OpenSSL's. To update, change the version and checksum, check the signature, build, and run the formats and https tests in BENCHMARKS.md before using it. Nothing updates it by itself.
-- **disgo surprises**, all checked in its v0.20.0 source:
+- **disgo surprises**, checked against its v0.21.0 source:
   - The voice manager knows connections by server: `CreateConn` hands back the server's connection if it still has one, and closing an old connection after a new one opened in the same server drops the new one.
-  - The audio sender sets up its cancel function in its own goroutine, so replacing a connection's frame provider right after setting one can crash. That's why there's one provider per connection.
-  - `SetOpusFrameProvider` doesn't wait for the old sender, so the sender can't deadlock against a join.
-  - For a frame too big for its 512-byte encrypt buffer, the UDP connection grows the buffer's capacity but passes it at its old length. dave-go reads the length and drops the frame, which made songs stutter. `roomy` in `dave.go` hands dave-go the whole capacity.
-  - When a voice gateway closes with a reconnectable code, `connImpl` closes UDP and reopens with a fresh session, but `defaultAudioSender` exits on `net.ErrClosed` and closes its frame provider without being restarted. `senderClosed` in `voice.go` leaves voice if the sender stops while the connection is still open, so the player isn't wedged in silence.
+  - `SetOpusFrameProvider` doesn't wait for the old sender, so the sender can't deadlock against a join. Keeping one frame provider per connection also avoids swapping senders mid-song (and avoids an `Open`/`Close` race that existed before v0.21.0).
+  - `senderClosed` in `voice.go` leaves voice if the audio sender ever closes its frame provider while the connection is still open (which happened on reconnectable voice gateway closes in v0.20.0, fixed in v0.21.0), so the player can't stay wedged in silence.
 
 ## Benchmarks
 

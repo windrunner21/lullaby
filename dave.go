@@ -44,7 +44,7 @@ func (d *DAVE) Create(logger *slog.Logger, userID godave.UserID, callbacks godav
 	s := session.New(userID, callbacks, session.WithLogger(logger))
 	conn, ok := callbacks.(interface{ GuildID() snowflake.ID })
 	if !ok {
-		return roomy{s}
+		return s
 	}
 	d.mu.Lock()
 	old, had := d.sessions[conn.GuildID()]
@@ -54,17 +54,7 @@ func (d *DAVE) Create(logger *slog.Logger, userID godave.UserID, callbacks godav
 	if had {
 		old.Close()
 	}
-	return roomy{s}
-}
-
-// roomy hands dave-go the whole buffer disgo made for an encrypted frame.
-// disgo v0.20.0 grows the buffer's capacity for a big frame but passes it at
-// its old length of 512, which dave-go reads as too small. Every frame over
-// about 490 bytes was dropped, and songs stuttered.
-type roomy struct{ *session.Session }
-
-func (r roomy) Encrypt(ssrc uint32, frame, encrypted []byte) (int, error) {
-	return r.Session.Encrypt(ssrc, frame, encrypted[:cap(encrypted)])
+	return s
 }
 
 // hold reports whether a server's frames should wait, because its encryption
