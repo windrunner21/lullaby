@@ -17,6 +17,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/windrunner21/lullaby"
+	"github.com/windrunner21/lullaby/songs"
 )
 
 // A bot sets disgo up with DAVE's sessions and voice states in its cache,
@@ -105,4 +106,34 @@ func ExampleEvents() {
 		return err
 	}
 	_, _ = newMusic, play
+}
+
+// Request.Song plays a direct audio URL or live stream—like an internet radio
+// station, a podcast, or a self-hosted music server—without going through
+// search or yt-dlp. Request.Replace switches stations without leaving voice.
+func ExampleEngine_Play_live() {
+	var (
+		ctx                     context.Context
+		music                   *lullaby.Engine
+		guildID, voiceChannelID snowflake.ID
+	)
+	track, _, err := music.Play(ctx, lullaby.Request{
+		GuildID:   guildID,
+		ChannelID: voiceChannelID,
+		Replace:   true,
+		Song: &songs.Song{
+			Title:  "Groove Salad",
+			Artist: "SomaFM · Ambient",
+			Link:   "https://somafm.com/groovesalad/",
+			Audio: songs.Audio{
+				URL:  "https://ice1.somafm.com/groovesalad-128-mp3",
+				Live: true,
+			},
+		},
+	})
+	if err != nil {
+		fmt.Println("station unavailable:", err)
+		return
+	}
+	fmt.Println("tuned in to", track.Song().Title, "now playing:", track.StreamMeta().Title)
 }

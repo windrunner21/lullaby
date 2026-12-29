@@ -4,6 +4,21 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 
 ## [Unreleased]
 
+## [v0.6.0] — 2026-12-29
+
+*Direct audio playback, live radio & HLS streaming, ICY metadata, and seamless in-place switching.*
+
+### Added
+
+- Direct playback via `Request.Song` (`*songs.Song`) to play pre-resolved HTTP/HTTPS audio URLs (internet radio, podcasts, self-hosted music servers, CDNs with custom headers) or in-process `io.ReadCloser` sources via `songs.Audio.Open` (soundboards, TTS, local files; Open's context lives for the duration of the stream and cancels on close) without going through search, `yt-dlp`, or `SongCache`, while keeping `netguard` SSRF protection intact.
+- First-class live streaming (`internal/audio.FetchLive` & `internal/audio.FetchLiveHLS`): Shoutcast v1 (`ICY 200 OK` via single-syscall zero-copy `icyConn`) and Icecast/Shoutcast v2 support, `.m3u`/`.pls` radio playlist unwrapping, in-process `netguard`-protected live HLS streaming (avoiding `ffmpeg` network access and silent EOF on brief outages, falling back to `ffmpeg` with `-reconnect` only for encrypted/byte-range live HLS), low-latency live buffering (hard-capped 64 KiB fetcher, 25-frame / 500 ms Opus queue, `-probesize 32768 -analyzeduration 500000`), shared warm live HTTP transport (`NewLiveClient`), cross-origin sensitive header stripping on redirects, original-URL reconnect with jittered 2-minute outage budget and audio-progress stall detection, HTML/non-audio & permanent 4xx rejection (`songs.ErrUnplayable`), and ASCII-safe byte-exact ICY metadata demuxing (`icy-name`, `icy-genre`, `icy-br`, `StreamTitle` with ISO-8859-1 fallback).
+- `Track.Live()`, `Track.StreamMeta()`, `StreamMeta`, and optional non-breaking `MetadataEvents` (`MetadataChanged`, coalesced and delivered in order per track, flushing initial metadata once playing) so bots receive live "Now Playing" updates.
+- `Request.Replace` and `End.Replaced` to switch what's currently playing (e.g. changing radio stations or interrupting a live stream with a song) without leaving voice or losing the queue—verifying the replacement's first Opus frame before swapping, ensuring the newest `Replace` wins, pushing any just-promoted queue track back to `queue[0]`, and leaving current playback undisturbed if the replacement fails.
+
+### Fixed
+
+- Sanitize `\r` and `\n` out of HTTP headers passed to `ffmpeg` in `audio.OpenAt`, skip pre-preparing queued tracks behind a live stream or pre-connecting queued live tracks before their turn, and mirror dynamically detected live HLS status onto `Track.Song().Audio.Live`.
+
 ## [v0.5.1] — 2026-12-22
 
 *disgo v0.21.0 and no more encrypt buffer workaround.*
@@ -127,7 +142,8 @@ Notable changes to lullaby, newest first. Until `v1.0.0`, the public API may sti
 - Private-network guard (`netguard`), size limits on playlists, pieces, and yt-dlp output, and link token redaction in logs and errors.
 - Example bot (`examples/bot`), Lavalink benchmark harness (`cmd/voicebench`), and CI on Go 1.26 and stable.
 
-[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/windrunner21/lullaby/compare/v0.6.0...HEAD
+[v0.6.0]: https://github.com/windrunner21/lullaby/compare/v0.5.1...v0.6.0
 [v0.5.1]: https://github.com/windrunner21/lullaby/compare/v0.5.0...v0.5.1
 [v0.5.0]: https://github.com/windrunner21/lullaby/compare/v0.4.0...v0.5.0
 [v0.4.0]: https://github.com/windrunner21/lullaby/compare/v0.3.2...v0.4.0

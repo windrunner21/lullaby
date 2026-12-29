@@ -65,12 +65,17 @@ type Source struct {
 	Ready time.Time
 	// Playlist is true when URL is an HLS playlist of short pieces.
 	Playlist bool
+	// Live is true for a live stream without a fixed end.
+	Live bool
 	// Refresh returns a fresh Source for the same song when this one expires
 	// mid-download, or nil if the source can't be refreshed.
 	Refresh func(ctx context.Context) (Source, error)
 	// Ahead bounds initial buffered download bytes for this stream; <= 0 uses
 	// the default playing read-ahead (4 MiB).
 	Ahead int
+	// OnMeta is called whenever a live stream reports new metadata (such as
+	// Icecast/Shoutcast ICY headers or inline StreamTitle updates).
+	OnMeta func(LiveMeta)
 }
 
 // Fetch downloads src in pieces and passes the bytes on as they arrive, up to
@@ -150,16 +155,17 @@ type fetcher struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu      sync.Mutex
-	changed sync.Cond // when bytes arrive or are read, and when the download ends
-	limit   int       // max buffered bytes for this stream
-	waiting [][]byte  // arrived but not read yet, in slabs (from head)
-	head    int       // index of first live slab in waiting
-	read    int       // how much of the first slab has been read
-	size    int       // how many bytes are waiting
-	done    bool      // the download has ended
-	stopped bool      // closed, so what's left is dropped
-	err     error     // why the download ended early, or was stopped
+	mu       sync.Mutex
+	changed  sync.Cond // when bytes arrive or are read, and when the download ends
+	limit    int       // max buffered bytes for this stream
+	maxLimit int       // hard upper bound on limit (0 means uncapped); live streams set this
+	waiting  [][]byte  // arrived but not read yet, in slabs (from head)
+	head     int       // index of first live slab in waiting
+	read     int       // how much of the first slab has been read
+	size     int       // how many bytes are waiting
+	done     bool      // the download has ended
+	stopped  bool      // closed, so what's left is dropped
+	err      error     // why the download ended early, or was stopped
 }
 
 func newFetcher(ctx context.Context, limit int) (*fetcher, context.Context) {
@@ -173,13 +179,25 @@ func newFetcher(ctx context.Context, limit int) (*fetcher, context.Context) {
 	return f, ctx
 }
 
+// newCappedFetcher is newFetcher with a hard upper bound that SetAhead cannot
+// raise, so live streams stay near the live edge instead of promoting to 4 MiB.
+func newCappedFetcher(ctx context.Context, limit int) (*fetcher, context.Context) {
+	f, ctx := newFetcher(ctx, limit)
+	f.maxLimit = f.limit
+	return f, ctx
+}
+
 // SetAhead updates the stream's read-ahead limit (e.g. promoting a prepared
-// song to the full playing budget once its first frame goes out).
+// song to the full playing budget once its first frame goes out), clamped to
+// maxLimit when set.
 func (f *fetcher) SetAhead(n int) {
 	if n <= 0 {
 		n = ahead
 	}
 	f.mu.Lock()
+	if f.maxLimit > 0 && n > f.maxLimit {
+		n = f.maxLimit
+	}
 	f.limit = n
 	f.changed.Broadcast()
 	f.mu.Unlock()

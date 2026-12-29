@@ -21,6 +21,9 @@ const (
 	frame = Frame
 	// buffered is how many frames wait ready for Discord: 10 seconds.
 	buffered = 500
+	// liveBuffered is how many frames a live stream buffers ahead: 0.5 seconds,
+	// keeping radio near the live edge while absorbing jitter.
+	liveBuffered = 25
 )
 
 // Stream is a song on its way to Discord as 20 ms Opus frames. It fits disgo's
@@ -84,6 +87,17 @@ func StartAt(ctx context.Context, ffmpeg string, trim, base time.Duration) (*Str
 	})
 }
 
+// StartLive is Start tuned for live streams: smaller probe limits for fast
+// first-frame startup and a small Opus queue (liveBuffered, 500 ms) so
+// playback stays close to the live edge.
+func StartLive(ctx context.Context, ffmpeg string) (*Stream, error) {
+	return start(ctx, ffmpeg, startSpec{
+		input:     []string{"-probesize", "32768", "-analyzeduration", "500000", "-i", "pipe:0"},
+		pipeStdin: true,
+		bufSize:   liveBuffered,
+	})
+}
+
 // Open starts ffmpeg reading an HLS playlist at src itself, the way SoundCloud
 // and live streams come: Fetch can't download those in pieces. It only follows
 // web addresses, so a playlist can't point ffmpeg at files on the machine.
@@ -93,15 +107,33 @@ func Open(ctx context.Context, ffmpeg string, src Source) (*Stream, error) {
 
 // OpenAt is Open starting playback at offset at within src.
 func OpenAt(ctx context.Context, ffmpeg string, src Source, at time.Duration) (*Stream, error) {
-	if at < 0 {
+	if at < 0 || src.Live {
 		at = 0
 	}
 	// 30 s I/O inactivity timeout so a stalled live/encrypted HLS stream can't
 	// hold a voice connection indefinitely.
 	input := []string{"-rw_timeout", "30000000", "-protocol_whitelist", "http,https,tls,tcp,crypto"}
+	bufSize := 0
+	if src.Live {
+		bufSize = liveBuffered
+		input = append(input,
+			"-probesize", "32768",
+			"-analyzeduration", "500000",
+			"-reconnect", "1",
+			"-reconnect_streamed", "1",
+			"-reconnect_on_network_error", "1",
+			"-reconnect_delay_max", "5",
+		)
+	}
 	var headers strings.Builder
 	for k, vs := range src.Header {
+		if strings.ContainsAny(k, "\r\n") {
+			continue
+		}
 		for _, v := range vs {
+			if strings.ContainsAny(v, "\r\n") {
+				continue
+			}
 			headers.WriteString(k + ": " + v + "\r\n")
 		}
 	}
@@ -112,8 +144,9 @@ func OpenAt(ctx context.Context, ffmpeg string, src Source, at time.Duration) (*
 		input = append(input, "-ss", formatSeek(at))
 	}
 	return start(ctx, ffmpeg, startSpec{
-		input: append(input, "-i", src.URL),
-		base:  at,
+		input:   append(input, "-i", src.URL),
+		base:    at,
+		bufSize: bufSize,
 	})
 }
 
@@ -122,6 +155,7 @@ type startSpec struct {
 	outArgs   []string
 	pipeStdin bool
 	base      time.Duration
+	bufSize   int
 }
 
 func formatSeek(d time.Duration) string {
@@ -140,10 +174,14 @@ func start(ctx context.Context, ffmpeg string, spec startSpec) (*Stream, error) 
 	// Small pages hand each frame out as soon as it's encoded.
 	args = append(args, "-page_duration", "20000", "-f", "ogg", "pipe:1")
 
+	bufSize := spec.bufSize
+	if bufSize <= 0 {
+		bufSize = buffered
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Stream{
 		cancel: cancel,
-		frames: make(chan []byte, buffered),
+		frames: make(chan []byte, bufSize),
 		ready:  make(chan struct{}),
 		done:   make(chan struct{}),
 		base:   spec.base,

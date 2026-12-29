@@ -4,7 +4,9 @@
 package songs
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 )
@@ -47,6 +49,12 @@ type Audio struct {
 	Ready time.Time
 	// Expires is when URL stops working, or zero when unknown.
 	Expires time.Time
+	// Open opens the audio bytes directly when URL is empty, for in-process
+	// sources like local files, soundboard clips, TTS streams or custom audio
+	// bridges. The engine calls Open when playback or preparation actually
+	// starts (and again if Seek restarts a non-live track), and always closes
+	// the returned reader.
+	Open func(ctx context.Context) (io.ReadCloser, error)
 }
 
 // The errors Play can fail with for a song, to check with errors.Is.

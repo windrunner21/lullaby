@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +101,9 @@ const (
 	// to play. YouTube's work for 6 hours, so one that waited long in the
 	// queue is looked up again.
 	freshFor = 10 * time.Minute
+	// metaMinInterval throttles live MetadataEvents notifications per track so
+	// rapid ICY updates coalesce to the latest title without flooding the app.
+	metaMinInterval = time.Second
 )
 
 var (
@@ -235,8 +240,32 @@ type Events interface {
 type End struct {
 	// SkippedBy is who skipped it, if anyone.
 	SkippedBy snowflake.ID
+	// Replaced is true when another track took its place via Request.Replace.
+	Replaced bool
 	// Err says why it broke off, if it did.
 	Err error
+}
+
+// StreamMeta holds live metadata reported by a streaming source, such as
+// Icecast/Shoutcast ICY response headers and inline StreamTitle updates.
+type StreamMeta struct {
+	// Title is the current song or program title reported by the stream
+	// (ICY StreamTitle), e.g. "Artist - Track".
+	Title string
+	// Station is the station or stream name (ICY icy-name), when reported.
+	Station string
+	// Genre is the stream's genre (ICY icy-genre), when reported.
+	Genre string
+	// Bitrate is the stream's advertised bitrate in kbps (ICY icy-br), or 0.
+	Bitrate int
+}
+
+// MetadataEvents is an optional interface that Config.Events may also
+// implement to hear live metadata updates for a playing stream, such as a
+// radio station's current track changing. Like Events, MetadataChanged is
+// never called while the engine holds its own lock.
+type MetadataEvents interface {
+	MetadataChanged(guildID snowflake.ID, t *Track, meta StreamMeta)
 }
 
 // Request is a song asked for.
@@ -247,10 +276,22 @@ type Request struct {
 	// in the server already, it stays in its channel: the app decides who may
 	// ask for songs there.
 	ChannelID snowflake.ID
-	// Query is a song's name, or a link.
+	// Query is a song's name, or a link. Leave empty when Song is set.
 	Query string
+	// Song plays a pre-resolved song or live stream directly, skipping search
+	// and site lookups (YouTube, SoundCloud, catalogs, yt-dlp). Either
+	// Song.Audio.URL (http/https) or Song.Audio.Open must be set. Direct
+	// songs are never read from or written to Config.SongCache.
+	Song *songs.Song
 	// Next puts it at the front of the queue.
 	Next bool
+	// Replace plays this track right away in place of whatever is currently
+	// playing, without leaving voice or disturbing the queue. The replacement
+	// stream is opened and verified for its first frame before swapping, so a
+	// dead or broken source leaves the current track playing undisturbed.
+	// When nothing is playing, Replace behaves like a normal Play. Cannot be
+	// combined with Autoplay.
+	Replace bool
 	// Meta is the Track's.
 	Meta any
 	// Asked is when it was asked for, which the log counts from. It may be
@@ -275,18 +316,25 @@ type Track struct {
 
 	e           *Engine
 	autoplay    bool   // Request.Autoplay's, which never changes
+	direct      bool   // created from Request.Song; skips Finder and SongCache
+	replace     bool   // Request.Replace's, which never changes
 	refreshLink string // authorized lookup link kept in memory for refresh
 	// The rest is guarded by e.mu.
-	noCache    bool // private or account-only audio; never cached on disk
-	live       bool // live stream that can't be sought
-	ending     bool // Skip or Stop is ending this track; Seek and Pause must reject it
-	seeking    bool // an async Seek is opening a replacement stream while stream keeps playing
-	seekTarget time.Duration
-	song       songs.Song
-	stream     *audio.Stream // started once it plays, or is next in line; cleared once over
-	played     time.Duration // final played duration once detached
-	skipped    snowflake.ID  // who skipped it, if anyone
-	asked      time.Time
+	resolved    bool       // true once t.song has been populated
+	noCache     bool       // private or account-only audio; never cached on disk
+	live        bool       // live stream that can't be sought
+	streamMeta  StreamMeta // latest live stream metadata (ICY headers / StreamTitle)
+	metaSent    StreamMeta // last metadata delivered to MetadataEvents
+	metaPending bool       // streamMeta changed and awaits delivery to MetadataEvents
+	metaRunning bool       // single coalescing metadata notifier goroutine is running
+	ending      bool       // Skip or Stop is ending this track; Seek and Pause must reject it
+	seeking     bool       // an async Seek is opening a replacement stream while stream keeps playing
+	seekTarget  time.Duration
+	song        songs.Song
+	stream      *audio.Stream // started once it plays, or is next in line; cleared once over
+	played      time.Duration // final played duration once detached
+	skipped     snowflake.ID  // who skipped it, if anyone
+	asked       time.Time
 	// cover is its cover, found while the song starts, or nil for the
 	// song's own.
 	cover func() string
@@ -307,6 +355,21 @@ func (t *Track) Song() songs.Song {
 	t.e.mu.Lock()
 	defer t.e.mu.Unlock()
 	return owned(t.song)
+}
+
+// Live reports whether the track is a live stream without a fixed end.
+func (t *Track) Live() bool {
+	t.e.mu.Lock()
+	defer t.e.mu.Unlock()
+	return t.live || t.song.Audio.Live
+}
+
+// StreamMeta returns the latest live metadata reported by the stream, such as
+// a radio station's current track title (ICY StreamTitle).
+func (t *Track) StreamMeta() StreamMeta {
+	t.e.mu.Lock()
+	defer t.e.mu.Unlock()
+	return t.streamMeta
 }
 
 // Autoplay reports whether the app chose the song by itself, with
@@ -387,6 +450,9 @@ type player struct {
 	// the song next in line, which may not be next anymore; nil while none
 	// waits.
 	changed chan struct{}
+	// replaceGen increments on each Request.Replace so a newer Replace always
+	// wins over an older slower one.
+	replaceGen uint64
 }
 
 // playLocked plays t now, in a player with nothing playing. e.mu must be
@@ -426,15 +492,16 @@ func (p *player) queueChangedLocked() {
 
 // Engine plays music in any number of servers.
 type Engine struct {
-	ffmpeg string
-	http   *http.Client
-	yt     *sources.YouTube
-	sc     *sources.SoundCloud
-	finder *sources.Finder
-	conns  voice.Manager
-	dave   *DAVE
-	events Events
-	log    *slog.Logger // nil in tests: see logger
+	ffmpeg   string
+	http     *http.Client
+	liveHTTP *http.Client // shared Timeout:0 client with ICY support for live streams
+	yt       *sources.YouTube
+	sc       *sources.SoundCloud
+	finder   *sources.Finder
+	conns    voice.Manager
+	dave     *DAVE
+	events   Events
+	log      *slog.Logger // nil in tests: see logger
 	// guardLinks keeps links handed to ffmpeg off the private network. It's
 	// on unless Config.AllowPrivateLinks.
 	guardLinks bool
@@ -442,6 +509,8 @@ type Engine struct {
 	searchFor time.Duration
 	// senderWait is how long senderClosed waits; zero is senderClosedWait.
 	senderWait time.Duration
+	// metaInterval overrides metaMinInterval in tests; zero is metaMinInterval.
+	metaInterval time.Duration
 	// songCache keeps played songs' Opus audio on disk when Config.SongCache is set.
 	songCache *audio.Cache
 
@@ -567,6 +636,7 @@ func New(cfg Config) (*Engine, error) {
 	e := &Engine{
 		ffmpeg:     ffmpeg,
 		http:       client,
+		liveHTTP:   audio.NewLiveClient(client),
 		yt:         yt,
 		sc:         sc,
 		finder:     finder,
@@ -648,7 +718,7 @@ func public(err error) error {
 	if err == nil {
 		return nil
 	}
-	if (errors.Is(err, audio.ErrTooBig) || errors.Is(err, netguard.ErrPrivate)) && !errors.Is(err, songs.ErrUnplayable) {
+	if (errors.Is(err, audio.ErrTooBig) || errors.Is(err, audio.ErrNotAudio) || errors.Is(err, audio.ErrPermanent) || errors.Is(err, netguard.ErrPrivate)) && !errors.Is(err, songs.ErrUnplayable) {
 		err = fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
 	}
 	return redact.Error(err)
@@ -676,12 +746,47 @@ func (e *Engine) Play(ctx context.Context, r Request) (*Track, int, error) {
 	if e.life().Err() != nil {
 		return nil, 0, fmt.Errorf("%w: the engine's lifetime is over", ErrStopped)
 	}
-	t := &Track{Meta: r.Meta, e: e, asked: r.Asked, autoplay: r.Autoplay}
+	if r.Autoplay && r.Replace {
+		return nil, 0, errors.New("lullaby: Request.Replace cannot be used with Request.Autoplay")
+	}
+	t := &Track{Meta: r.Meta, e: e, asked: r.Asked, autoplay: r.Autoplay, replace: r.Replace}
+	if r.Song != nil {
+		song := owned(*r.Song)
+		switch {
+		case song.Audio.URL == "" && song.Audio.Open == nil:
+			return nil, 0, fmt.Errorf("%w: Song needs Audio.URL or Audio.Open", songs.ErrUnplayable)
+		case song.Audio.URL != "" && song.Audio.Open != nil:
+			return nil, 0, fmt.Errorf("%w: Song cannot set both Audio.URL and Audio.Open", songs.ErrUnplayable)
+		case song.Audio.URL != "":
+			if err := validateAudioURL(song.Audio.URL); err != nil {
+				return nil, 0, public(err)
+			}
+		}
+		t.direct = true
+		t.resolved = true
+		t.noCache = true
+		t.live = song.Audio.Live
+		t.song = song
+	}
 	place, err := e.start(ctx, r.GuildID, r.ChannelID, r.Query, t, r.Next)
 	if err != nil {
 		return nil, 0, public(err)
 	}
 	return t, place, nil
+}
+
+func validateAudioURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %w", songs.ErrUnplayable, err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("%w: unsupported audio URL scheme %q", songs.ErrUnplayable, u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("%w: audio URL has no host", songs.ErrUnplayable)
+	}
+	return nil
 }
 
 // Playing returns the song playing in a server, if any.
@@ -943,6 +1048,7 @@ func (e *Engine) Seek(guildID snowflake.ID, t *Track, at time.Duration) error {
 		t:           t,
 		gen:         gen,
 		song:        song,
+		direct:      t.direct,
 		noCache:     noCache,
 		refreshLink: refreshLink,
 		at:          at,
