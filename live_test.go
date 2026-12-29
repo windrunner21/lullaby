@@ -898,3 +898,82 @@ func TestPlayDirectLiveHLSInGoAndEncryptedFallback(t *testing.T) {
 	raw, _ = os.ReadFile(argsFile)
 	t.Errorf("encrypted live HLS ffmpeg args missing -reconnect:\n%s", string(raw))
 }
+
+func TestColdReplaceLiveVerifiesFirstFrame(t *testing.T) {
+	// An encoder that exits immediately with 0 bytes simulates an undecodable
+	// or silent live stream. On a cold Replace (nothing playing yet), Play
+	// must fail WaitReady with ErrUnplayable so callers can fall back to the
+	// next station instead of showing a silent "Live" track.
+	failFFmpeg := filepath.Join(t.TempDir(), "empty-ffmpeg")
+	if err := os.WriteFile(failFFmpeg, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e := newDirectEngine(t, &http.Client{}, failFFmpeg, app{}, true, "")
+
+	_, _, err := e.Play(context.Background(), Request{
+		GuildID:   1,
+		ChannelID: 100,
+		Replace:   true,
+		Song: &songs.Song{
+			Title: "Silent Station",
+			Audio: songs.Audio{
+				Live: true,
+				Open: func(ctx context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader("garbage")), nil
+				},
+			},
+		},
+	})
+	if !errors.Is(err, songs.ErrUnplayable) {
+		t.Fatalf("cold live Replace on silent stream err = %v, want ErrUnplayable", err)
+	}
+	if cur, ok := e.Playing(1); ok {
+		t.Fatalf("Playing = %v after failed cold live Replace, want nothing playing", cur)
+	}
+}
+
+func TestDirectEncryptedHLSBlockedWhenGuardLinksEnabled(t *testing.T) {
+	// A public .m3u8 pointing a key/segment at a private IP must NOT fall back
+	// to ffmpeg -i <url> when AllowPrivateLinks is false (guardLinks == true).
+	spy := filepath.Join(t.TempDir(), "spy-ffmpeg")
+	argsLog := filepath.Join(t.TempDir(), "args.log")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> %q\nexit 0\n", argsLog)
+	if err := os.WriteFile(spy, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=AES-128,URI=\"http://192.168.1.1/secret\"\n#EXTINF:6.0,\nhttp://192.168.1.1/seg.ts\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/vnd.apple.mpegurl"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})}
+
+	e := newDirectEngine(t, client, spy, app{}, false, "")
+	for _, live := range []bool{true, false} {
+		_, _, err := e.Play(context.Background(), Request{
+			GuildID:   1,
+			ChannelID: 100,
+			Song: &songs.Song{
+				Title: "Malicious Encrypted HLS",
+				Audio: songs.Audio{
+					URL:      "https://1.1.1.1/enc.m3u8",
+					Playlist: true,
+					Live:     live,
+				},
+			},
+		})
+		if !errors.Is(err, songs.ErrUnplayable) {
+			t.Errorf("live=%v encrypted direct HLS err = %v, want ErrUnplayable", live, err)
+		}
+	}
+	if raw, err := os.ReadFile(argsLog); err == nil && strings.Contains(string(raw), "enc.m3u8") {
+		t.Errorf("ffmpeg was invoked directly on guarded encrypted HLS URL:\n%s", string(raw))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

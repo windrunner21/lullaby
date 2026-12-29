@@ -323,7 +323,7 @@ func (e *Engine) replacePlaying(ctx context.Context, guildID snowflake.ID, want 
 	owner.stream = res.stream
 	t.song, t.live, t.stream, t.cover = res.song, res.live, res.stream, cover
 	e.mu.Unlock()
-	return e.swapPlaying(ctx, guildID, want, target, gen, t)
+	return e.swapPlaying(ctx, guildID, want, target, gen, t, nil)
 }
 
 // swapPlaying atomically replaces want's currently playing track with t,
@@ -331,7 +331,7 @@ func (e *Engine) replacePlaying(ctx context.Context, guildID snowflake.ID, want 
 // Only the newest Replace (matching gen) and a non-cancelled ctx may win. If
 // target finished and a queued track took over while t was opening, that queued
 // track is pushed back to the front of p.queue rather than being lost.
-func (e *Engine) swapPlaying(ctx context.Context, guildID snowflake.ID, want *player, target *Track, gen uint64, t *Track) (int, error) {
+func (e *Engine) swapPlaying(ctx context.Context, guildID snowflake.ID, want *player, target *Track, gen uint64, t *Track, started func()) (int, error) {
 	for {
 		e.mu.Lock()
 		if e.lifeLocked().Err() != nil {
@@ -352,7 +352,7 @@ func (e *Engine) swapPlaying(ctx context.Context, guildID snowflake.ID, want *pl
 		}
 		old := p.playing
 		if old == nil {
-			p.playLocked(t, nil)
+			p.playLocked(t, started)
 			e.flushMetaLocked(guildID, t)
 			needPrep := !t.live && len(p.queue) > 0
 			e.mu.Unlock()
@@ -645,8 +645,10 @@ func (e *Engine) playNow(ctx context.Context, guildID, channelID snowflake.ID, q
 	return e.begin(guildID, j.p, t, next, started)
 }
 
-// beginReplace starts t in want if nothing plays, or verifies its first frame
-// and swaps it in place of whatever started while playNow was opening.
+// beginReplace starts t in want if nothing plays (after verifying the first
+// frame for live tracks so dead streams fail fast instead of playing silence),
+// or verifies its first frame and swaps it in place of whatever started while
+// playNow was opening.
 func (e *Engine) beginReplace(ctx context.Context, guildID snowflake.ID, want *player, t *Track, started func()) (int, error) {
 	e.mu.Lock()
 	p, ok := e.players[guildID]
@@ -655,7 +657,7 @@ func (e *Engine) beginReplace(ctx context.Context, guildID snowflake.ID, want *p
 		t.stream.Close()
 		return 0, ErrStopped
 	}
-	if p.playing == nil {
+	if p.playing == nil && !t.live {
 		p.playLocked(t, started)
 		e.flushMetaLocked(guildID, t)
 		e.mu.Unlock()
@@ -677,7 +679,7 @@ func (e *Engine) beginReplace(ctx context.Context, guildID snowflake.ID, want *p
 		}
 		return 0, err
 	}
-	return e.swapPlaying(ctx, guildID, want, target, gen, t)
+	return e.swapPlaying(ctx, guildID, want, target, gen, t, started)
 }
 
 // begin plays t in want now if nothing is playing, or puts it in the queue if
@@ -1193,6 +1195,11 @@ func (e *Engine) openStream(wait, life context.Context, opts openOpts) (openResu
 			return openResult{}, err
 		}
 		// Only encrypted or byte-range live HLS playlists fall back to ffmpeg.
+		// When guardLinks is enabled, refuse the ffmpeg fallback for direct
+		// songs because ffmpeg fetches key and segment URLs without netguard.
+		if e.guardLinks && opts.direct {
+			return openResult{}, fmt.Errorf("%w: encrypted or byte-range live HLS is blocked when private link protection is enabled", songs.ErrUnplayable)
+		}
 		if e.guardLinks {
 			if err := netguard.CheckLink(wait, eff.URL); err != nil {
 				if wait.Err() != nil {
@@ -1309,6 +1316,9 @@ func (e *Engine) openStream(wait, life context.Context, opts openOpts) (openResu
 	}
 	if !errors.Is(err, audio.ErrNotSimple) {
 		e.logger().Debug("reading the playlist failed, ffmpeg will try", redact.Attr(err))
+	}
+	if e.guardLinks && opts.direct {
+		return openResult{}, fmt.Errorf("%w: encrypted or unsupported HLS is blocked when private link protection is enabled", songs.ErrUnplayable)
 	}
 	if e.guardLinks {
 		if err := netguard.CheckLink(wait, effective.URL); err != nil {
