@@ -640,7 +640,7 @@ func TestSeekHLSSkipsSegmentsAndEncryptedStartsSingleFFmpeg(t *testing.T) {
 }
 
 func TestAutoplaySanitizesPrivateDisplayLink(t *testing.T) {
-	enc, _ := taggedEncoder(t, 0x33, 20)
+	enc := silentEncoder(t)
 	client := &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Host == "soundcloud.com" && r.URL.Path == "/":
